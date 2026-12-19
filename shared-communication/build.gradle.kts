@@ -148,3 +148,12 @@ tasks.configureEach {
         dependsOn(buildRusshNativeAndroid)
     }
 }
+
+// 測試輸出全開：smoke 真連線證據與失敗訊息直接進 CI log。
+tasks.withType<Test>().configureEach {
+    testLogging {
+        events("passed", "failed", "skipped")
+        showStandardStreams = true
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
+}
