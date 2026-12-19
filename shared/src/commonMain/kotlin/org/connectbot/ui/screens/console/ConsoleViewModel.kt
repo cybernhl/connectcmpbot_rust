@@ -12,7 +12,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.connectbot.service.TerminalBridge
 import org.connectbot.service.TerminalManager
-import org.connectbot.terminal.ProgressState
+import org.connectbot.terminal.ui.ProgressState
 
 data class ConsoleUiState(
     val bridges: List<TerminalBridge> = emptyList(),

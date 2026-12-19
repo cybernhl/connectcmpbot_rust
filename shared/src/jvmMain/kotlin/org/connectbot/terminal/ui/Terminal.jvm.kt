@@ -1,4 +1,4 @@
-package org.connectbot.terminal
+package org.connectbot.terminal.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable

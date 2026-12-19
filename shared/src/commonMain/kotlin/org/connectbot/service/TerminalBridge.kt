@@ -8,12 +8,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.connectbot.data.entity.Host
-import org.connectbot.terminal.DelKeyMode
-import org.connectbot.terminal.ProgressState
-import org.connectbot.terminal.TerminalEmulator
-import org.connectbot.terminal.TerminalEmulatorFactory
-import org.connectbot.terminal.ModifierManager
-import org.connectbot.terminal.DefaultModifierManager
+import org.connectbot.terminal.ui.DelKeyMode
+import org.connectbot.terminal.ui.ProgressState
+import org.connectbot.terminal.ui.TerminalEmulator
+import org.connectbot.terminal.ui.TerminalEmulatorFactory
+import org.connectbot.terminal.ui.ModifierManager
+import org.connectbot.terminal.ui.DefaultModifierManager
 import org.connectbot.transport.AbsTransport
 
 data class AuthBanner(

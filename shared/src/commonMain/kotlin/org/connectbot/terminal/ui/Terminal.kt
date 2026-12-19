@@ -1,4 +1,4 @@
-package org.connectbot.terminal
+package org.connectbot.terminal.ui
 
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier

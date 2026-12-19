@@ -23,7 +23,7 @@ import org.connectbot.console_menu_reconnect
 import org.connectbot.console_menu_disconnect
 import org.jetbrains.compose.resources.stringResource
 import org.connectbot.service.LocalTerminalManager
-import org.connectbot.terminal.Terminal
+import org.connectbot.terminal.ui.Terminal
 import org.connectbot.ui.screens.LoadingScreen
 
 @OptIn(ExperimentalMaterial3Api::class)

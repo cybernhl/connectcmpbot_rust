@@ -71,7 +71,7 @@ termlib（terminal emulator 與 Compose Terminal 元件）：已同步的 connec
 fork 內沒有 termlib 原始碼，它以 Maven 依賴 `org.connectbot:termlib:0.4.0`
 （Apache-2.0、libvterm native）引入，且該 artifact 只有 Android 版、無 KMP
 variant。階段 2 第一批因此在 shared 內以 expect/actual 切分
-（`org.connectbot.terminal` common 抽象）：Android actual 接真 termlib，
+（`org.connectbot.terminal.ui` common 抽象）：Android actual 接真 termlib，
 JVM/Desktop actual 暫為純文字 fallback（標 TODO），之後以 ref 的 KMP
 termlib 移植（commonMain + libvterm JNI）或上游 KMP 化換掉 fallback；
 iOS 開 target 時需補 actual。
