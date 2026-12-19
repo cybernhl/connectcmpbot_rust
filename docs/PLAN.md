@@ -1,7 +1,7 @@
 # connectcmpbot_rust 主計畫
 
 最後更新：2026-12-19
-狀態：階段 0（本文件）完成；階段 1 起步（shared-communication 切分 + JitPack 發布設定）。
+狀態：階段 0、1 完成（JitPack 0.0.A 已發布、AppDemo 已 depend）；階段 2 第一批進行中（真 termlib）。
 
 ## 1. 目標
 
@@ -58,9 +58,23 @@ resize、斷線、狀態流（Disconnected / Connecting / Connected / Closed / E
 形狀參考 shared 原有 `transport/AbsTransport.kt`、`Transport.kt`，
 但介面本身不依賴 ConnectBot 的 Host entity 與 TerminalBridge，避免通訊層反向依賴 UI 層。
 
-termlib（terminal emulator 與 Compose Terminal 元件）目前不在根層；
-階段 1 在 shared 內以 stub 隔離（`org.connectbot.terminal` stub package，
-每個 stub 檔頭標 TODO），階段 2 再從已同步的 connectbot fork 移植真 termlib 換掉。
+SSH 實作可插拔（2026-12-19 使用者補充方向）：`CommunicationTransport`
+byte-stream 介面是換實作的接縫，實作可插拔——FakeTransport（現行）、
+Russh（Rust，下一批）、Cbssh（ConnectBot 原本方式，Android 上可選）——
+讓 Android 上可換 SSH 實作，library 因此多一個用途（同一 UI/通訊介面、
+底層 SSH 可替換）。注意 byte-stream 之外 SSH 專屬能力需要在介面層預留：
+認證（password / publickey / keyboard-interactive）、host key 驗證、
+port forwarding、channel（session / exec / subsystem）等，下一批接 russh
+時一併設計介面形狀，不要只用 byte-stream 硬湊。
+
+termlib（terminal emulator 與 Compose Terminal 元件）：已同步的 connectbot
+fork 內沒有 termlib 原始碼，它以 Maven 依賴 `org.connectbot:termlib:0.4.0`
+（Apache-2.0、libvterm native）引入，且該 artifact 只有 Android 版、無 KMP
+variant。階段 2 第一批因此在 shared 內以 expect/actual 切分
+（`org.connectbot.terminal` common 抽象）：Android actual 接真 termlib，
+JVM/Desktop actual 暫為純文字 fallback（標 TODO），之後以 ref 的 KMP
+termlib 移植（commonMain + libvterm JNI）或上游 KMP 化換掉 fallback；
+iOS 開 target 時需補 actual。
 
 ## 5. 分階段規劃與驗收標準
 
@@ -84,7 +98,9 @@ termlib（terminal emulator 與 Compose Terminal 元件）目前不在根層；
 - russh 整合進 `shared-communication`：JVM/Android 經 JNI（參考 ref 的 russh-ffi 形狀，
   但對照已同步的 russh fork 重核 API）；iOS 預定 Kotlin/Native cinterop 接
   Rust staticlib 的 C ABI。
-- 以真 termlib（自已同步 connectbot fork 移植）換掉階段 1 的 stub。
+- 以真 termlib 換掉階段 1 的 stub（第一批：Android 接
+  `org.connectbot:termlib:0.4.0` 真實作，Desktop 暫純文字 fallback，
+  KMP 移植為後續批次）。
 - 驗收：三平台皆能以 russh 連真 SSH server、打字、resize、斷線重連。
 
 ### 階段 3：獨立編譯 / 發布（發布設定已於階段 1 先行）
