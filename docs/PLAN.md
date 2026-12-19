@@ -1,7 +1,7 @@
 # connectcmpbot_rust 主計畫
 
-最後更新：2026-12-19
-狀態：階段 0、1 完成（JitPack 0.0.A 已發布、AppDemo 已 depend）；階段 2 第一批進行中（真 termlib）。
+最後更新：2026-12-20
+狀態：階段 0、1 完成；階段 2 真 termlib（Android，0.0.K）與 SSH 可插拔介面 + russh JNI 引擎（0.0.L，CI 真連線 smoke 驗證 password/publickey、JitPack 發布含 native .so、AppDemo 已 depend）完成。Cbssh 引擎、Desktop 真 termlib、iOS 待後續批次。
 
 ## 1. 目標
 
@@ -60,7 +60,7 @@ resize、斷線、狀態流（Disconnected / Connecting / Connected / Closed / E
 
 SSH 實作可插拔（2026-12-19 使用者補充方向）：`CommunicationTransport`
 byte-stream 介面是換實作的接縫，實作可插拔——FakeTransport（現行）、
-Russh（Rust，下一批）、Cbssh（ConnectBot 原本方式，Android 上可選）——
+Russh（Rust，已接，0.0.L）、Cbssh（ConnectBot 原本方式，Android 上可選，下一批）——
 讓 Android 上可換 SSH 實作，library 因此多一個用途（同一 UI/通訊介面、
 底層 SSH 可替換）。注意 byte-stream 之外 SSH 專屬能力需要在介面層預留：
 認證（password / publickey / keyboard-interactive）、host key 驗證、
