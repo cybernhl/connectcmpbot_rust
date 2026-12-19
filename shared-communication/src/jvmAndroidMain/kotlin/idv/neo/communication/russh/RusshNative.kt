@@ -43,8 +43,8 @@ internal object RusshNative {
     }
 
     private fun nativeResourcePath(): String? {
-        val os = System.getProperty("os.name").lowercase()
-        val arch = when (System.getProperty("os.arch").lowercase()) {
+        val os = System.getProperty("os.name")?.lowercase() ?: return null
+        val arch = when (System.getProperty("os.arch")?.lowercase()) {
             "amd64", "x86_64" -> "x86_64"
             "aarch64", "arm64" -> "aarch64"
             else -> return null
