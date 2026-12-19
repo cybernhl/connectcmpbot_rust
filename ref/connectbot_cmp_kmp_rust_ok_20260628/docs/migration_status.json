@@ -1,0 +1,51 @@
+{
+  "project": "ConnectBot KMP",
+  "last_updated": "2024-06-18",
+  "overall_progress_percentage": 65,
+  "phases": [
+    {
+      "name": "Phase 1: Foundations",
+      "status": "Completed",
+      "tasks": [
+        { "id": "f1", "name": "Theme/Style Migration", "status": "Completed" },
+        { "id": "f2", "name": "Core Entity (Host.kt)", "status": "Completed" },
+        { "id": "f3", "name": "App Shell / LoadingScreen", "status": "Completed" }
+      ]
+    },
+    {
+      "name": "Phase 2: Resources",
+      "status": "Completed",
+      "tasks": [
+        { "id": "r1", "name": "Strings.xml to Compose Resources", "status": "Completed" },
+        { "id": "r2", "name": "Vector Drawables Migration", "status": "Completed" }
+      ]
+    },
+    {
+      "name": "Phase 3: Data Layer",
+      "status": "Completed",
+      "tasks": [
+        { "id": "d1", "name": "Repository Abstraction", "status": "Completed" },
+        { "id": "d2", "name": "Database KMP Logic (Room)", "status": "Completed" },
+        { "id": "d3", "name": "Pubkey/Profile/ColorScheme Repositories", "status": "Completed" }
+      ]
+    },
+    {
+      "name": "Phase 4: Common UI Components",
+      "status": "In Progress",
+      "tasks": [
+        { "id": "c1", "name": "Shared ListItems / Dialogs", "status": "Completed" },
+        { "id": "c2", "name": "TerminalView Component", "status": "Completed" },
+        { "id": "c3", "name": "Common UI Utils (IconColors, etc.)", "status": "Completed" }
+      ]
+    },
+    {
+      "name": "Phase 5: Screens & ViewModels",
+      "status": "In Progress",
+      "tasks": [
+        { "id": "s1", "name": "HostList Screen", "status": "Completed" },
+        { "id": "s2", "name": "HostEditor Screen", "status": "Completed" },
+        { "id": "s3", "name": "Console (Terminal) Screen", "status": "In Progress" }
+      ]
+    }
+  ]
+}

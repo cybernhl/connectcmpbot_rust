@@ -1,0 +1,2 @@
+headers = russh_ffi.h
+package = idv.neo.russh.ffi.native

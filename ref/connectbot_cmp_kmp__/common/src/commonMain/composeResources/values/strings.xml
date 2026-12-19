@@ -1,0 +1,18 @@
+<resources>
+    <string name="mqtt_role">MQTT (Role: </string>
+    <string name="disconnect">Disconnect</string>
+    <string name="connect">Connect</string>
+    <string name="sent">Sent:</string>
+    <string name="received">Received:</string>
+    <string name="status">Status: </string>
+    <string name="subscribe">Subscribe</string>
+    <string name="role">Role:</string>
+    <string name="select_role">Select Role</string>
+    <string name="confirm">Confirm</string>
+    <string name="base_topic">Base Topic</string>
+    <string name="reset_stats">Reset Stats</string>
+    <string name="message_to_send">Message to Send</string>
+    <string name="send_messages">Send Message</string>
+    <string name="sent_messages">Sent Messages:</string>
+    <string name="received_messages">Received Messages:</string>
+</resources>

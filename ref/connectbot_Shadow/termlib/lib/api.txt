@@ -1,0 +1,122 @@
+// Signature format: 4.0
+package org.connectbot.terminal {
+
+  public interface ModifierManager {
+    method public void clearTransients();
+    method public boolean isAltActive();
+    method public boolean isCtrlActive();
+    method public boolean isShiftActive();
+  }
+
+  public interface SelectionController {
+    method public void clearSelection();
+    method public String copySelection();
+    method public void finishSelection();
+    method public boolean isSelectionActive();
+    method public void moveSelectionDown();
+    method public void moveSelectionLeft();
+    method public void moveSelectionRight();
+    method public void moveSelectionUp();
+    method public void startSelection(optional org.connectbot.terminal.SelectionMode mode);
+    method public void toggleSelection();
+    method public void toggleSelectionMode();
+    property public abstract boolean isSelectionActive;
+  }
+
+  public enum SelectionMode {
+    enum_constant public static final org.connectbot.terminal.SelectionMode BLOCK;
+    enum_constant public static final org.connectbot.terminal.SelectionMode LINE;
+    enum_constant public static final org.connectbot.terminal.SelectionMode NONE;
+  }
+
+  public final class TerminalDimensions {
+    ctor public TerminalDimensions(int rows, int columns);
+    method public int component1();
+    method public int component2();
+    method public org.connectbot.terminal.TerminalDimensions copy(int rows, int columns);
+    method public int getColumns();
+    method public int getRows();
+    property public final int columns;
+    property public final int rows;
+  }
+
+  public sealed interface TerminalEmulator {
+    method public void applyColorScheme(int[] ansiColors, int defaultForeground, int defaultBackground);
+    method public void clearScreen();
+    method public void dispatchCharacter(int modifiers, char character);
+    method public void dispatchKey(int modifiers, int key);
+    method public org.connectbot.terminal.TerminalDimensions getDimensions();
+    method public void resize(int newRows, int newCols);
+    method public int setAnsiPalette(int[] ansiColors);
+    method public int setDefaultColors(int foreground, int background);
+    method public void writeInput(byte[] data, optional int offset, optional int length);
+    method public void writeInput(java.nio.ByteBuffer buffer, int length);
+    property public abstract org.connectbot.terminal.TerminalDimensions dimensions;
+  }
+
+  public final class TerminalEmulatorFactory {
+    ctor public TerminalEmulatorFactory();
+    field public static final org.connectbot.terminal.TerminalEmulatorFactory.Companion Companion;
+  }
+
+  public static final class TerminalEmulatorFactory.Companion {
+    method public org.connectbot.terminal.TerminalEmulator create(optional android.os.Looper looper, optional int initialRows, optional int initialCols, optional long defaultForeground, optional long defaultBackground, optional kotlin.jvm.functions.Function1<? super byte[],kotlin.Unit> onKeyboardInput, optional kotlin.jvm.functions.Function0<kotlin.Unit>? onBell, optional kotlin.jvm.functions.Function1<? super org.connectbot.terminal.TerminalDimensions,kotlin.Unit>? onResize, optional kotlin.jvm.functions.Function1<? super java.lang.String,kotlin.Unit>? onClipboardCopy);
+  }
+
+  public final class TerminalKt {
+    method @androidx.compose.runtime.Composable public static void Terminal(org.connectbot.terminal.TerminalEmulator terminalEmulator, optional androidx.compose.ui.Modifier modifier, optional android.graphics.Typeface typeface, optional long initialFontSize, optional long minFontSize, optional long maxFontSize, optional long backgroundColor, optional long foregroundColor, optional boolean keyboardEnabled, optional boolean showSoftKeyboard, optional androidx.compose.ui.focus.FocusRequester focusRequester, optional kotlin.jvm.functions.Function0<kotlin.Unit> onTerminalTap, optional kotlin.jvm.functions.Function1<? super java.lang.Boolean,kotlin.Unit> onImeVisibilityChanged, optional kotlin.Pair<java.lang.Integer,java.lang.Integer>? forcedSize, optional org.connectbot.terminal.ModifierManager? modifierManager, optional kotlin.jvm.functions.Function1<? super org.connectbot.terminal.SelectionController,kotlin.Unit>? onSelectionControllerAvailable);
+    method @VisibleForTesting @androidx.compose.runtime.Composable public static void TerminalWithAccessibility(org.connectbot.terminal.TerminalEmulator terminalEmulator, optional androidx.compose.ui.Modifier modifier, optional android.graphics.Typeface typeface, optional long initialFontSize, optional long minFontSize, optional long maxFontSize, optional long backgroundColor, optional long foregroundColor, optional boolean keyboardEnabled, optional boolean showSoftKeyboard, optional androidx.compose.ui.focus.FocusRequester focusRequester, optional kotlin.jvm.functions.Function0<kotlin.Unit> onTerminalTap, optional kotlin.jvm.functions.Function1<? super java.lang.Boolean,kotlin.Unit> onImeVisibilityChanged, optional kotlin.Pair<java.lang.Integer,java.lang.Integer>? forcedSize, optional org.connectbot.terminal.ModifierManager? modifierManager, optional Boolean? forceAccessibilityEnabled, optional kotlin.jvm.functions.Function1<? super org.connectbot.terminal.SelectionController,kotlin.Unit>? onSelectionControllerAvailable);
+  }
+
+  public final class VTermKey {
+    field public static final int BACKSPACE = 3; // 0x3
+    field public static final int DEL = 10; // 0xa
+    field public static final int DOWN = 6; // 0x6
+    field public static final int END = 12; // 0xc
+    field public static final int ENTER = 1; // 0x1
+    field public static final int ESCAPE = 4; // 0x4
+    field public static final int FUNCTION_0 = 256; // 0x100
+    field public static final int FUNCTION_1 = 257; // 0x101
+    field public static final int FUNCTION_10 = 266; // 0x10a
+    field public static final int FUNCTION_11 = 267; // 0x10b
+    field public static final int FUNCTION_12 = 268; // 0x10c
+    field public static final int FUNCTION_2 = 258; // 0x102
+    field public static final int FUNCTION_3 = 259; // 0x103
+    field public static final int FUNCTION_4 = 260; // 0x104
+    field public static final int FUNCTION_5 = 261; // 0x105
+    field public static final int FUNCTION_6 = 262; // 0x106
+    field public static final int FUNCTION_7 = 263; // 0x107
+    field public static final int FUNCTION_8 = 264; // 0x108
+    field public static final int FUNCTION_9 = 265; // 0x109
+    field public static final int HOME = 11; // 0xb
+    field public static final int INS = 9; // 0x9
+    field public static final org.connectbot.terminal.VTermKey INSTANCE;
+    field public static final int KP_0 = 512; // 0x200
+    field public static final int KP_1 = 513; // 0x201
+    field public static final int KP_2 = 514; // 0x202
+    field public static final int KP_3 = 515; // 0x203
+    field public static final int KP_4 = 516; // 0x204
+    field public static final int KP_5 = 517; // 0x205
+    field public static final int KP_6 = 518; // 0x206
+    field public static final int KP_7 = 519; // 0x207
+    field public static final int KP_8 = 520; // 0x208
+    field public static final int KP_9 = 521; // 0x209
+    field public static final int KP_COMMA = 524; // 0x20c
+    field public static final int KP_DIVIDE = 527; // 0x20f
+    field public static final int KP_ENTER = 528; // 0x210
+    field public static final int KP_EQUAL = 529; // 0x211
+    field public static final int KP_MINUS = 525; // 0x20d
+    field public static final int KP_MULT = 522; // 0x20a
+    field public static final int KP_PERIOD = 526; // 0x20e
+    field public static final int KP_PLUS = 523; // 0x20b
+    field public static final int LEFT = 7; // 0x7
+    field public static final int NONE = 0; // 0x0
+    field public static final int PAGEDOWN = 14; // 0xe
+    field public static final int PAGEUP = 13; // 0xd
+    field public static final int RIGHT = 8; // 0x8
+    field public static final int TAB = 2; // 0x2
+    field public static final int UP = 5; // 0x5
+  }
+
+}
+

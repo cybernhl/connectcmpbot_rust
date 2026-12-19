@@ -1,0 +1,3 @@
+[submodule "russh"]
+	path = russh
+	url = git@github.com:cybernhl/russh.git
