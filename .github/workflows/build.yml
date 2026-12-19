@@ -27,8 +27,27 @@ jobs:
       # assemble 會編兩個模組的全部 target（jvm jar + android aar）。
       # 不用 continue-on-error：紅就是紅。
       - name: Build shared-communication and shared
-        run: ./gradlew :shared-communication:assemble :shared:assemble --stacktrace
+        shell: bash
+        run: |
+          set -o pipefail
+          ./gradlew :shared-communication:assemble :shared:assemble --stacktrace 2>&1 | tee /tmp/build.log
 
       # 驗證 JitPack 發布路徑：兩個 KMP library 都能 publishToMavenLocal。
       - name: Verify publishToMavenLocal (JitPack path)
-        run: ./gradlew :shared-communication:publishToMavenLocal :shared:publishToMavenLocal -x test --console=plain --stacktrace
+        shell: bash
+        run: |
+          set -o pipefail
+          ./gradlew :shared-communication:publishToMavenLocal :shared:publishToMavenLocal -x test --console=plain --stacktrace 2>&1 | tee /tmp/publish.log
+
+      # 失敗時把錯誤摘要打成 annotation，未登入也查得到原因（log 本身要登入）。
+      - name: Surface failure summary
+        if: failure()
+        shell: bash
+        run: |
+          for f in /tmp/build.log /tmp/publish.log; do
+            [ -f "$f" ] || continue
+            grep -E "^e: |error:|FAILURE:|What went wrong" -A 4 "$f" | head -60 | while IFS= read -r line; do
+              esc=$(printf '%s' "$line" | sed 's/%/%25/g')
+              echo "::error::$esc"
+            done
+          done
