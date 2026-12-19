@@ -24,7 +24,7 @@ import org.connectbot.service.TerminalManager
 internal class CommunicationTransportAdapter(
     private val delegate: CommunicationTransport,
     private val protocol: CommunicationProtocol,
-) : AbsTransport {
+) : AbsTransport() {
 
     constructor(
         delegate: CommunicationTransport,
