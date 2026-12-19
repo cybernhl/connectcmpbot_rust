@@ -17,6 +17,8 @@ class FakeTransportTest {
         val job = launch {
             transport.incoming.collect { received += it.decodeToString() }
         }
+        // SharedFlow 無 replay：先讓 collector 訂閱，否則漏掉 banner。
+        advanceUntilIdle()
 
         transport.connect(
             ConnectionConfig(hostname = "example.com", username = "demo")
