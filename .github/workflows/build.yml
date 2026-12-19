@@ -67,7 +67,7 @@ jobs:
           RC=${PIPESTATUS[0]}
           set -e
           echo "::notice::gradle rc=$RC"
-          grep -E "RUSSH-SMOKE-(PASSWORD|PUBLICKEY)-OK|FAILED|tests completed" /tmp/build.log | head -20 | while IFS= read -r line; do echo "::notice::$line"; done
+          grep -E "RUSSH-SMOKE-(PASSWORD|PUBLICKEY)-OK|SMOKE-DEBUG|russh-ffi:|FAILED|tests completed" /tmp/build.log | head -20 | while IFS= read -r line; do echo "::notice::$line"; done
           exit $RC
 
       # 驗證 JitPack 發布路徑：兩個 KMP library 都能 publishToMavenLocal。
