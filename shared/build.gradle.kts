@@ -116,3 +116,11 @@ compose.resources {
     packageOfResClass = "org.connectbot"
     generateResClass = always
 }
+
+// KSP commonMain metadata 產物被各 target 的 KSP task 讀取，
+// 須明示相依（Kotlin 2.4 / Gradle 嚴格檢查 implicit dependency）。
+tasks.configureEach {
+    if (name.startsWith("kspKotlin") && name != "kspCommonMainKotlinMetadata") {
+        dependsOn("kspCommonMainKotlinMetadata")
+    }
+}
