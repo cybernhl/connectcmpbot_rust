@@ -10,7 +10,8 @@ before_install:
   # JitPack 的 SDK platform 目錄是 android-37.0，AGP 以 hash android-37 查找，
   # 先建 symlink 對齊（target 由 AGP 建置時安裝）。
   - |
-    SDK="$HOME/.android"
+    SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/opt/android-sdk-linux}}"
+    echo "SDK=$SDK ANDROID_HOME=$ANDROID_HOME"
     SM=$(find "$SDK" -name sdkmanager -type f 2>/dev/null | head -1)
     if [ -n "$SM" ]; then yes | "$SM" --sdk_root="$SDK" "platforms;android-37.0" || true; fi
     if [ -d "$SDK/platforms/android-37.0" ] && [ ! -d "$SDK/platforms/android-37" ]; then
