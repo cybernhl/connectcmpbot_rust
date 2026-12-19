@@ -4,7 +4,22 @@
 #   com.github.cybernhl.connectcmpbot_rust:shared-communication:<tag>
 # compileSdk 37.1 由 shared/build.gradle.kts 明示 minorApiLevel，
 # AGP 會自行下載對應 platform，不需在這裡處理 SDK 目錄。
+# russh-ffi native 建置需要 Rust toolchain + Android NDK：
+# before_install 以 rustup 安裝 stable 與 Android targets，
+# NDK 不存在時以 sdkmanager 補裝。
 jdk:
   - openjdk21
+before_install:
+  - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+  - export PATH="$HOME/.cargo/bin:$PATH" && rustup target add aarch64-linux-android x86_64-linux-android && cargo --version
+  - |
+    SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/android-sdk}}"
+    if ! ls -d "$SDK"/ndk/* >/dev/null 2>&1; then
+      SDKMANAGER=$(find "$SDK" -name sdkmanager -type f 2>/dev/null | head -1)
+      if [ -n "$SDKMANAGER" ]; then
+        yes | "$SDKMANAGER" --sdk_root="$SDK" "ndk;27.2.12479018" || true
+      fi
+    fi
+    ls -d "$SDK"/ndk/* 2>/dev/null || echo "NDK not found under $SDK"
 install:
-  - ./gradlew :shared-communication:publishToMavenLocal :shared:publishToMavenLocal --console=plain
+  - export PATH="$HOME/.cargo/bin:$PATH" && ./gradlew :shared-communication:publishToMavenLocal :shared:publishToMavenLocal --console=plain
