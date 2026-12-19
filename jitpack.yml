@@ -2,23 +2,9 @@
 # 座標（<tag> 為 git tag，版號字母遞增 0.0.A 起步）：
 #   com.github.cybernhl.connectcmpbot_rust:shared:<tag>
 #   com.github.cybernhl.connectcmpbot_rust:shared-communication:<tag>
+# compileSdk 37.1 由 shared/build.gradle.kts 明示 minorApiLevel，
+# AGP 會自行下載對應 platform，不需在這裡處理 SDK 目錄。
 jdk:
   - openjdk21
-before_install:
-  # JitPack SDK platform 目錄為 android-37.0，AGP 以 hash android-37 查找；
-  # 直接下載 platform zip，在兩個可能的 SDK 根目錄各實體複製一份對齊。
-  - |
-    curl -sL -o /tmp/platform-37.zip https://dl.google.com/android/repository/platform-37.0_r02.zip
-    for SDK in "$ANDROID_HOME" "$ANDROID_SDK_ROOT" /opt/android-sdk-linux "$HOME/.android"; do
-      [ -n "$SDK" ] || continue
-      mkdir -p "$SDK/platforms" 2>/dev/null || continue
-      rm -rf "$SDK/platforms/android-37" "$SDK/platforms/android-37.0"
-      unzip -q -o /tmp/platform-37.zip -d "$SDK/platforms" || continue
-      cp -r "$SDK/platforms/android-37.0" "$SDK/platforms/android-37" || continue
-      sed -i 's/ApiLevel=37.0/ApiLevel=37/g' "$SDK/platforms/android-37/source.properties" || true
-      rm -rf "$SDK/platforms/android-37.0"
-      grep ApiLevel "$SDK/platforms/android-37/source.properties" || true
-      echo "SDK=$SDK"; ls "$SDK/platforms" || true
-    done
 install:
   - ./gradlew :shared-communication:publishToMavenLocal :shared:publishToMavenLocal --console=plain

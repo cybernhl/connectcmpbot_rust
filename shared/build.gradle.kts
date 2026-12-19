@@ -13,7 +13,7 @@ plugins {
 // JitPack 發布：版號字母遞增（0.0.A 起步），正式版號由專案主人自己改。
 // JitPack 以 git tag 為版本，座標 com.github.cybernhl.connectcmpbot_rust:shared:<tag>。
 group = "com.github.cybernhl.connectcmpbot_rust"
-version = "0.0.J"
+version = "0.0.K"
 
 kotlin {
     jvmToolchain(17)
@@ -21,7 +21,14 @@ kotlin {
     
     androidLibrary {
        namespace = "org.connectbot"
-       compileSdk = 37
+       // API 37 起 platform 帶 minor 版號（android-37.1）；termlib 0.4.0 AAR
+       // 要求 minCompileSdk 37.1，須明示 minorApiLevel，否則 AGP 以 hash
+       // android-37 查找、JitPack SDK 只有 android-37.0 目錄而失敗。
+       compileSdk {
+           version = release(37) {
+               minorApiLevel = 1
+           }
+       }
        minSdk = 24
     
        compilerOptions {
