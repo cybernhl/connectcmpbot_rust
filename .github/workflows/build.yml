@@ -40,7 +40,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          ./gradlew :shared-communication:assemble :shared:assemble --stacktrace 2>&1 | tee /tmp/cargo.log /tmp/build.log
+          ./gradlew :shared-communication:assemble :shared:assemble --stacktrace 2>&1 | tee /tmp/build.log
 
       # 通訊層單元測試（FakeTransport echo、SSH capability 不支援回報）。
       - name: Test shared-communication (JVM)
