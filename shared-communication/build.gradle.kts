@@ -133,9 +133,13 @@ kotlin {
 
 tasks.named("processJvmMainResources") { dependsOn(buildRusshNativeJvm) }
 
-// Android jniLibs：AGP KMP library 的 android extension（若不存在則在 CI 揭露）。
-extensions.configure<com.android.build.api.dsl.LibraryExtension>("android") {
-    sourceSets.getByName("main").jniLibs.srcDir(generatedAndroidJniLibs)
+// Android jniLibs：AGP 9 KMP library 無 android extension，走 androidComponents variant sources。
+extensions.configure<com.android.build.api.variant.LibraryAndroidComponentsExtension>("androidComponents") {
+    onVariants { variant ->
+        variant.sources.jniLibs?.addStaticSourceDirectory(
+            generatedAndroidJniLibs.get().asFile.absolutePath
+        )
+    }
 }
 tasks.configureEach {
     if (name.contains("JniLib", ignoreCase = true) || name.startsWith("merge") && name.contains("Native")) {
