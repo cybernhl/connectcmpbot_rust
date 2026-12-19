@@ -1,7 +1,7 @@
 # connectcmpbot_rust 主計畫
 
 最後更新：2026-12-19
-狀態：階段 0（本文件）完成；階段 1 起步進行中（shared-communication 切分）。
+狀態：階段 0（本文件）完成；階段 1 起步（shared-communication 切分 + JitPack 發布設定）。
 
 ## 1. 目標
 
@@ -88,10 +88,24 @@ termlib（terminal emulator 與 Compose Terminal 元件）目前不在根層；
 - 以真 termlib（自已同步 connectbot fork 移植）換掉階段 1 的 stub。
 - 驗收：三平台皆能以 russh 連真 SSH server、打字、resize、斷線重連。
 
-### 階段 3：獨立編譯 / 發布
+### 階段 3：獨立編譯 / 發布（發布設定已於階段 1 先行）
 - `shared` 與 `shared-communication` 各自能獨立用 JitPack 發布或 GitHub Actions 編譯驗證。
+  發布設定（maven-publish + 根層 `jitpack.yml`）已在階段 1 先加上，
+  版號字母遞增 `0.0.A` 起步，正式版號由專案主人自己改；
+  座標 `com.github.cybernhl.connectcmpbot_rust:shared:<tag>` 與
+  `com.github.cybernhl.connectcmpbot_rust:shared-communication:<tag>`。
+  JitPack 實際建置需打 tag 才觸發，tag 由專案主人決定時機，不擅自打。
 - app 層維持 AppDemo 薄殼，Actions 把 app 編出來。
 - 驗收：兩個 library 各自 tag 後 JitPack 建置成功，AppDemo 改吃發布版仍能編。
+
+## 5.1 最終形態（2026-12-19 定案）
+
+- **app 從 AppDemo 的 `connectbot` branch 由其 GitHub Actions 產生**；
+  AppDemo 那邊只有 demo / 宿主殼，實際 UI 全在 connectcmpbot_rust。
+- **connectcmpbot_rust 經 JitPack 發布成 library**，讓其他 app / library
+  直接 depend 使用。AppDemo 最終也是 depend JitPack 產生的 library，
+  **不是** submodule 原始碼嫁接；submodule（`app/`）只是目前的連接方式，
+  嫁接驗證完成後應移除，改吃發布版。
 
 ## 6. 已知問題
 

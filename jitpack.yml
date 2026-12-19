@@ -1,0 +1,10 @@
+# JitPack 建置定義：checkout tag 後跑 install，產出兩個 KMP library。
+# 座標（<tag> 為 git tag，版號字母遞增 0.0.A 起步）：
+#   com.github.cybernhl.connectcmpbot_rust:shared:<tag>
+#   com.github.cybernhl.connectcmpbot_rust:shared-communication:<tag>
+# 消費者（含 AppDemo connectbot branch）加 maven { url = uri("https://jitpack.io") }
+# 後即可 depend，不需 submodule 原始碼。
+jdk:
+  - openjdk21
+install:
+  - ./gradlew :shared-communication:publishToMavenLocal :shared:publishToMavenLocal -x test --console=plain

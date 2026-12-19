@@ -28,3 +28,7 @@ jobs:
       # 不用 continue-on-error：紅就是紅。
       - name: Build shared-communication and shared
         run: ./gradlew :shared-communication:assemble :shared:assemble --stacktrace
+
+      # 驗證 JitPack 發布路徑：兩個 KMP library 都能 publishToMavenLocal。
+      - name: Verify publishToMavenLocal (JitPack path)
+        run: ./gradlew :shared-communication:publishToMavenLocal :shared:publishToMavenLocal -x test --console=plain --stacktrace

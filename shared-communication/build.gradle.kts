@@ -3,7 +3,13 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
     alias(libs.plugins.android.kotlin.multiplatform.library)
+    `maven-publish`
 }
+
+// JitPack 發布：版號字母遞增（0.0.A 起步），正式版號由專案主人自己改。
+// JitPack 以 git tag 為版本，座標 com.github.cybernhl.connectcmpbot_rust:shared-communication:<tag>。
+group = "com.github.cybernhl.connectcmpbot_rust"
+version = "0.0.A"
 
 kotlin {
     jvmToolchain(17)
