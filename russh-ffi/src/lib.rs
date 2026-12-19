@@ -496,7 +496,7 @@ async fn connect_async(
                 continue;
             };
             let hash_alg = if algo.starts_with("ssh-rsa") || algo.starts_with("rsa-") {
-                session.best_supported_rsa_hash().await.ok().flatten()
+                session.best_supported_rsa_hash().await.ok().flatten().flatten()
             } else {
                 None
             };
@@ -695,7 +695,7 @@ pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_connect(
                     ..
                 }) => reader_callbacks.on_exit(
                     -1,
-                    Some(&signal_name.to_string()),
+                    Some(&format!("{signal_name:?}")),
                     core_dumped,
                     Some(&error_message),
                 ),
