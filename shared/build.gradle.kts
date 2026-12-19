@@ -15,7 +15,7 @@ kotlin {
     
     androidLibrary {
        namespace = "org.connectbot"
-       compileSdk = 37
+       compileSdk = 36
        minSdk = 24
     
        compilerOptions {

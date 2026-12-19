@@ -11,7 +11,7 @@ kotlin {
 
     androidLibrary {
         namespace = "idv.neo.communication"
-        compileSdk = 37
+        compileSdk = 36
         minSdk = 24
 
         compilerOptions {
