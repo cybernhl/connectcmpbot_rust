@@ -20,7 +20,7 @@ Android（之後 iOS）才能共用同一套。
 | `cybernhl/russh` | 使用者 fork 的 russh（Rust async SSH client/server library，Apache-2.0）。**已跟 upstream 同步**，與 ref 裡的舊版不同。 |
 | `ref/connectbot_cmp_kmp_rust_ok_20260628` | 2026-06 的半成功版：Desktop 已連通、可以打字，焦點修法在裡面。**只當參考**，其 ConnectBot / russh 版本皆為舊版，搬程式碼時須對照已同步的 fork 重新核對 API，不可整包照抄。 |
 | `ref/` 其他目錄 | 更早的嘗試（connectbot_Shadow、connectbot_cmp_kmp 多份複製），僅供對照，不進建置。 |
-| `cybernhl/AppDemo`（submodule `app/`） | app 宿主層。`connectbot` branch 目前是空的 app 層空位；`trilivechat` branch 是最完整範本（androidApp / desktopApp / iosApp / webApp + `.github/workflows/build-app.yml`）。 |
+| `cybernhl/AppDemo` | app 宿主層（public，履歷作品集，一個 app demo 一個 branch）。`connectbot` branch 為本專案 app 殼，depend 本 repo 經 JitPack 發布的 library；`trilivechat` branch 是最完整範本（androidApp / desktopApp / iosApp / webApp + `.github/workflows/build-app.yml`）。 |
 
 歷史脈絡：ConnectBot 做過兩三次，第一次用 Shadow 做法有成功，後來改 CMP/KMP；
 Desktop 版焦點問題有修、堪用（已連通可打字），但細節未仔細測過。
@@ -47,7 +47,6 @@ connectcmpbot_rust/
 ├── shared-communication/    # 通訊層（idv.neo.communication）：byte-stream transport 介面
 │                            #   階段 1 先放介面 + FakeTransport
 │                            #   階段 2 接 russh（JVM/Android 走 JNI，iOS 走 cinterop + C ABI）
-├── app/                     # submodule → cybernhl/AppDemo（connectbot branch 填 app 殼）
 ├── docs/                    # 本計畫 + docs/ref/ 舊文件對照
 └── ref/                     # 先前嘗試，唯讀參考，不進建置
 ```
@@ -103,9 +102,9 @@ termlib（terminal emulator 與 Compose Terminal 元件）目前不在根層；
 - **app 從 AppDemo 的 `connectbot` branch 由其 GitHub Actions 產生**；
   AppDemo 那邊只有 demo / 宿主殼，實際 UI 全在 connectcmpbot_rust。
 - **connectcmpbot_rust 經 JitPack 發布成 library**，讓其他 app / library
-  直接 depend 使用。AppDemo 最終也是 depend JitPack 產生的 library，
-  **不是** submodule 原始碼嫁接；submodule（`app/`）只是目前的連接方式，
-  嫁接驗證完成後應移除，改吃發布版。
+  直接 depend 使用。AppDemo 已 depend JitPack 產生的 library
+  （`0.0.A`，2026-12-19 建置與 CI 驗證通過），
+  **不是** submodule 原始碼嫁接；原 submodule（`app/`）已移除。
 
 ## 6. 已知問題
 
