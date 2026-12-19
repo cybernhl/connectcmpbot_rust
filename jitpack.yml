@@ -16,6 +16,7 @@ before_install:
       unzip -q -o /tmp/platform-37.zip -d "$SDK/platforms" || continue
       cp -r "$SDK/platforms/android-37.0" "$SDK/platforms/android-37" || continue
       sed -i 's/ApiLevel=37.0/ApiLevel=37/g' "$SDK/platforms/android-37/source.properties" || true
+      rm -rf "$SDK/platforms/android-37.0"
       grep ApiLevel "$SDK/platforms/android-37/source.properties" || true
       echo "SDK=$SDK"; ls "$SDK/platforms" || true
     done
