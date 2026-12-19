@@ -40,14 +40,14 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          ./gradlew :shared-communication:assemble :shared:assemble --stacktrace 2>&1 | tee /tmp/build.log
+          ./gradlew :shared-communication:assemble :shared:assemble --console=plain --stacktrace 2>&1 | tee /tmp/build.log
 
       # 通訊層單元測試（FakeTransport echo、SSH capability 不支援回報）。
       - name: Test shared-communication (JVM)
         shell: bash
         run: |
           set -o pipefail
-          ./gradlew :shared-communication:jvmTest --stacktrace 2>&1 | tee /tmp/test.log
+          ./gradlew :shared-communication:jvmTest --console=plain --stacktrace 2>&1 | tee /tmp/test.log
 
       # russh 真連線 smoke：起 russh_smoke_server，JVM 經 JNI 連入
       # （password + publickey 外部簽名），驗證 banner/echo。
