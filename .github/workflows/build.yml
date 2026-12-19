@@ -77,10 +77,10 @@ jobs:
         if: failure()
         shell: bash
         run: |
-          for f in /tmp/cargo.log /tmp/build.log /tmp/test.log /tmp/publish.log; do
+          for f in /tmp/cargo.log /tmp/build.log /tmp/test.log /tmp/smoke.log /tmp/publish.log; do
             [ -f "$f" ] || continue
-            { grep -E "^e: |Execution failed|Caused by|error(\[|:)|FAILED|FAILURE:|not found|No such|What went wrong|Task .* not found|requires|compileSdk|minSdk|Dependency .* requires|issues were found" -A 4 "$f" || true; } | head -400 | while IFS= read -r line; do
-              esc=$(printf '%s' "$line" | sed 's/%/%25/g')
-              echo "::error::$esc"
-            done
+            # 單一 annotation（%0A 換行）避免每步 annotation 上限吃掉後段；
+            # 取尾段，真正的 FAILURE 細節在 log 後面。
+            msg=$({ grep -E "^e: |Execution failed|Caused by|error(\[|:)|FAILED|FAILURE:|not found|No such|What went wrong|Process .* finished|requires|issues were found" -A 6 "$f" || true; } | tail -100 | sed 's/%/%25/g' | paste -sd'|' - | sed 's/|/%0A/g')
+            [ -n "$msg" ] && echo "::error file=$f::$msg"
           done
