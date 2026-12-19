@@ -350,12 +350,13 @@ impl client::Handler for Handler {
         names: &russh::Names,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
+        // Name 型別無 Display，用 Debug 形狀（演算法名）。
         self.callbacks.on_connection_info(
-            &names.kex.to_string(),
+            &format!("{:?}", names.kex),
             &names.key.to_string(),
-            &names.client_cipher.to_string(),
-            &names.client_mac.to_string(),
-            &names.client_compression.to_string(),
+            &format!("{:?}", names.client_cipher),
+            &format!("{:?}", names.client_mac),
+            &format!("{:?}", names.client_compression),
         );
         Ok(())
     }
