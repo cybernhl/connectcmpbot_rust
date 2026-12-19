@@ -93,9 +93,13 @@ class RusshSmokeTest {
                 override suspend fun onPublicKeysNeeded(
                     hostname: String,
                     username: String,
-                ): List<AuthKey> = listOf(authKey)
+                ): List<AuthKey> {
+                    println("SMOKE-DEBUG publicKeysNeeded blob=${authKey.publicKeyBlob.size}")
+                    return listOf(authKey)
+                }
 
                 override suspend fun onSignatureRequest(key: AuthKey, dataToSign: ByteArray): ByteArray {
+                    println("SMOKE-DEBUG signRequest key=${key.id} data=${dataToSign.size}")
                     val signer = Signature.getInstance("Ed25519")
                     signer.initSign(keyPair.private)
                     signer.update(dataToSign)

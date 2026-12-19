@@ -493,6 +493,7 @@ async fn connect_async(
             }
             let openssh = format!("{algo} {blob}");
             let Ok(public_key) = russh::keys::PublicKey::from_openssh(&openssh) else {
+                eprintln!("russh-ffi: public key parse failed for {algo}");
                 continue;
             };
             let hash_alg = if algo.starts_with("ssh-rsa") || algo.starts_with("rsa-") {
@@ -515,7 +516,10 @@ async fn connect_async(
                 Ok(AuthResult::Failure { remaining_methods, .. }) => {
                     remaining = remaining_methods.iter().map(String::from).collect();
                 }
-                Err(_) => continue,
+                Err(e) => {
+                    eprintln!("russh-ffi: publickey auth signer error: {e}");
+                    continue;
+                }
             }
         }
     }
@@ -535,9 +539,16 @@ async fn connect_async(
     }
 
     if !authed && (remaining.is_empty() || remaining.iter().any(|m| m == "keyboard-interactive")) {
-        let mut response = session
+        let Ok(mut response) = session
             .authenticate_keyboard_interactive_start(&params.username, None::<String>)
-            .await?;
+            .await
+        else {
+            return Err(format!(
+                "SSH authentication failed (remaining methods: {})",
+                remaining.join(",")
+            )
+            .into());
+        };
         loop {
             match response {
                 KeyboardInteractiveAuthResponse::Success => {
