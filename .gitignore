@@ -157,3 +157,4 @@ target
 russh-ffi/target/
 !russh-ffi/src/bin/
 !russh-ffi/src/bin/*.rs
+shared-communication/src/androidMain/jniLibs/

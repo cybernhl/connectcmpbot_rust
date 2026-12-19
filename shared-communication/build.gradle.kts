@@ -70,7 +70,8 @@ val russhNativeEnabled: Boolean =
 val russhFfiDir = rootProject.layout.projectDirectory.dir("russh-ffi")
 val russhTargetDir = layout.buildDirectory.dir("russh-ffi-target")
 val generatedJvmNative = layout.buildDirectory.dir("generated/russhNative/jvmResources")
-val generatedAndroidJniLibs = layout.buildDirectory.dir("generated/russhNative/androidJniLibs")
+// AGP KMP library 慣例：src/androidMain/jniLibs 會進 AAR；cargo 產物寫這裡（gitignore）。
+val generatedAndroidJniLibs = layout.projectDirectory.dir("src/androidMain/jniLibs")
 
 val buildRusshNativeJvm by tasks.registering(Exec::class) {
     onlyIf { russhNativeEnabled }
@@ -133,14 +134,6 @@ kotlin {
 
 tasks.named("processJvmMainResources") { dependsOn(buildRusshNativeJvm) }
 
-// Android jniLibs：AGP 9 KMP library 無 android extension，走 androidComponents variant sources。
-extensions.configure<com.android.build.api.variant.LibraryAndroidComponentsExtension>("androidComponents") {
-    onVariants { variant ->
-        variant.sources.jniLibs?.addStaticSourceDirectory(
-            generatedAndroidJniLibs.get().asFile.absolutePath
-        )
-    }
-}
 tasks.configureEach {
     if (name.contains("JniLib", ignoreCase = true) || name.startsWith("merge") && name.contains("Native")) {
         dependsOn(buildRusshNativeAndroid)
