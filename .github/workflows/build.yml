@@ -71,7 +71,7 @@ jobs:
           RC=${PIPESTATUS[0]}
           set -e
           echo "::notice::smoke gradle rc=$RC"
-          grep -hE "RUSSH-SMOKE|FAILED|PASSED|RuntimeException|authentication failed" /tmp/smoke.log | head -40 | while IFS= read -r line; do echo "::notice::$line"; done
+          tail -40 /tmp/smoke.log | while IFS= read -r line; do echo "::notice::$line"; done
           grep -rhE "RUSSH-SMOKE|failure message" shared-communication/build/test-results/ 2>/dev/null | head -20 | while IFS= read -r line; do echo "::notice::$line"; done
           exit $RC
           grep -E "RUSSH-SMOKE-(PASSWORD|PUBLICKEY)-OK" /tmp/smoke.log || \
