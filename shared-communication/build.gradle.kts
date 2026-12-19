@@ -74,6 +74,7 @@ val generatedJvmNative = layout.buildDirectory.dir("generated/russhNative/jvmRes
 val generatedAndroidJniLibs = layout.projectDirectory.dir("src/androidMain/jniLibs")
 
 val buildRusshNativeJvm by tasks.registering(Exec::class) {
+    notCompatibleWithConfigurationCache("cargo native build captures script paths")
     onlyIf { russhNativeEnabled }
     inputs.dir(russhFfiDir.dir("src"))
     inputs.file(russhFfiDir.file("Cargo.toml"))
@@ -92,6 +93,7 @@ val buildRusshNativeJvm by tasks.registering(Exec::class) {
 }
 
 val buildRusshNativeAndroid by tasks.registering(Exec::class) {
+    notCompatibleWithConfigurationCache("cargo native build captures script paths")
     onlyIf { russhNativeEnabled }
     inputs.dir(russhFfiDir.dir("src"))
     inputs.file(russhFfiDir.file("Cargo.toml"))
@@ -135,7 +137,11 @@ kotlin {
     }
 }
 
-tasks.named("processJvmMainResources") { dependsOn(buildRusshNativeJvm) }
+tasks.configureEach {
+    if (name.contains("ProcessResources") || name == "jvmJar") {
+        dependsOn(buildRusshNativeJvm)
+    }
+}
 
 tasks.configureEach {
     if (name.contains("JniLib", ignoreCase = true) || name.startsWith("merge") && name.contains("Native")) {
