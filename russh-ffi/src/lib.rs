@@ -394,9 +394,16 @@ impl russh::Signer for CallbackSigner {
         let callbacks = self.callbacks.clone();
         let key_id = self.key_id.clone();
         async move {
-            callbacks
+            // russh Signer 契約：回傳完整 signed packet
+            // （to_sign + string signature_blob），不是只有 signature。
+            // Kotlin 回傳 signature blob（string algorithm + string sig）。
+            let signature_blob = callbacks
                 .sign_request(&key_id, &to_sign)
-                .ok_or_else(|| SignError("signing declined or failed".into()))
+                .ok_or_else(|| SignError("signing declined or failed".into()))?;
+            let mut signed = to_sign;
+            signed.extend_from_slice(&(signature_blob.len() as u32).to_be_bytes());
+            signed.extend_from_slice(&signature_blob);
+            Ok(signed)
         }
     }
 }
