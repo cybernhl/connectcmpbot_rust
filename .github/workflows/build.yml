@@ -48,45 +48,27 @@ jobs:
           set -o pipefail
           cargo build --release --manifest-path russh-ffi/Cargo.toml --all-targets 2>&1 | tee /tmp/cargo.log
 
-      # 階段1 驗證範圍：shared-communication 與 shared 的 JVM + Android 編譯。
-      # assemble 會編兩個模組的全部 target（jvm jar + android aar）。
+      # assemble（JVM jar + Android AAR，含 russh native）+ jvmTest
+      # （含 russh 真連線 smoke：先起 russh_smoke_server，password +
+      # publickey 外部簽名）。單一 gradle invocation 避免反覆 configure。
       # 不用 continue-on-error：紅就是紅。
-      - name: Build shared-communication and shared
+      - name: Build and test (incl. russh smoke)
+        timeout-minutes: 20
         shell: bash
         run: |
           set -o pipefail
-          ./gradlew :shared-communication:assemble :shared:assemble --console=plain --stacktrace 2>&1 | tee /tmp/build.log
-
-      # 通訊層單元測試（FakeTransport echo、SSH capability 不支援回報）。
-      - name: Test shared-communication (JVM)
-        shell: bash
-        run: |
-          set -o pipefail
-          ./gradlew :shared-communication:jvmTest --console=plain --stacktrace 2>&1 | tee /tmp/test.log
-
-      # russh 真連線 smoke：起 russh_smoke_server，JVM 經 JNI 連入
-      # （password + publickey 外部簽名），驗證 banner/echo。
-      - name: Russh JNI smoke test (real connection)
-        timeout-minutes: 10
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo build --release --manifest-path russh-ffi/Cargo.toml --bin russh_smoke_server 2>&1 | tee /tmp/smoke-build.log
           ./russh-ffi/target/release/russh_smoke_server 2222 > /tmp/smoke-server.log 2>&1 &
           SERVER_PID=$!
           trap "kill $SERVER_PID || true" EXIT
           for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log && break; sleep 1; done
           cat /tmp/smoke-server.log
           set +e
-          RUSSH_SMOKE_PORT=2222 timeout 180 ./gradlew :shared-communication:jvmTest --tests "*RusshSmokeTest*" --console=plain --stacktrace 2>&1 | tee /tmp/smoke.log
+          RUSSH_SMOKE_PORT=2222 ./gradlew :shared-communication:assemble :shared:assemble :shared-communication:jvmTest --console=plain --stacktrace 2>&1 | tee /tmp/build.log
           RC=${PIPESTATUS[0]}
           set -e
-          echo "::notice::smoke gradle rc=$RC"
-          tail -40 /tmp/smoke.log | while IFS= read -r line; do echo "::notice::$line"; done
-          grep -rhE "RUSSH-SMOKE|failure message" shared-communication/build/test-results/ 2>/dev/null | head -20 | while IFS= read -r line; do echo "::notice::$line"; done
+          echo "::notice::gradle rc=$RC"
+          grep -E "RUSSH-SMOKE-(PASSWORD|PUBLICKEY)-OK|FAILED|tests completed" /tmp/build.log | head -20 | while IFS= read -r line; do echo "::notice::$line"; done
           exit $RC
-          grep -E "RUSSH-SMOKE-(PASSWORD|PUBLICKEY)-OK" /tmp/smoke.log || \
-            grep -rhE "RUSSH-SMOKE-(PASSWORD|PUBLICKEY)-OK" shared-communication/build/test-results/ shared-communication/build/reports/ || true
 
       # 驗證 JitPack 發布路徑：兩個 KMP library 都能 publishToMavenLocal。
       - name: Verify publishToMavenLocal (JitPack path)
