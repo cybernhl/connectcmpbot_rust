@@ -155,3 +155,5 @@ target
 
 # russh-ffi Rust build output
 russh-ffi/target/
+!russh-ffi/src/bin/
+!russh-ffi/src/bin/*.rs
