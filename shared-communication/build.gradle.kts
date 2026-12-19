@@ -116,6 +116,9 @@ val buildRusshNativeAndroid by tasks.registering(Exec::class) {
           LINKER="${'$'}TOOLCHAIN/${'$'}{CLANG_PREFIX}-linux-android24-clang"
           env "CARGO_TARGET_$(echo "${'$'}TARGET" | tr 'a-z-' 'A-Z_')_LINKER=${'$'}LINKER" \
               "CC_${'$'}TARGET=${'$'}LINKER" \
+              "AR_${'$'}TARGET=${'$'}TOOLCHAIN/llvm-ar" \
+              "RANLIB_${'$'}TARGET=${'$'}TOOLCHAIN/llvm-ranlib" \
+              "TARGET_CC=${'$'}LINKER" "TARGET_AR=${'$'}TOOLCHAIN/llvm-ar" \
               cargo build --release --target "${'$'}TARGET" \
                 --manifest-path "${russhFfiDir.file("Cargo.toml").asFile.absolutePath}"
           mkdir -p "${generatedAndroidJniLibs.asFile.absolutePath}/${'$'}ABI"
