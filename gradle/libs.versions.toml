@@ -1,6 +1,6 @@
 [versions]
 #region Base Plugin
-agp = "8.13.2" # Ref : https://developer.android.com/build/releases/past-releases
+agp = "9.1.0" # Ref : https://developer.android.com/build/releases/past-releases
 # kotlin = "2.1.10"
 # ksp = "2.1.10-1.0.29"
 # kotlin = "2.2.21"
