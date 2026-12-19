@@ -37,7 +37,7 @@ class RusshSmokeTest {
             }
             sb.toString()
         }
-        transport.connect(
+        withTimeout(30_000) { transport.connect(
             SshConnectionConfig(hostname = "127.0.0.1", port = port!!, username = "demo"),
             object : SshCallbacks {
                 override suspend fun verifyHostKey(
@@ -52,7 +52,7 @@ class RusshSmokeTest {
                 override suspend fun onPasswordNeeded(hostname: String, username: String): String =
                     "smoke-pass"
             },
-        )
+        ) }
         assertEquals(TransportState.Connected, transport.state.value)
         transport.resize(100, 40, 0, 0)
         transport.write("hello\n".encodeToByteArray())
@@ -81,7 +81,7 @@ class RusshSmokeTest {
             }
             sb.toString()
         }
-        transport.connect(
+        withTimeout(30_000) { transport.connect(
             SshConnectionConfig(hostname = "127.0.0.1", port = port!!, username = "demo"),
             object : SshCallbacks {
                 override suspend fun verifyHostKey(
@@ -104,7 +104,7 @@ class RusshSmokeTest {
                     return sshString("ssh-ed25519") + sshString(signature)
                 }
             },
-        )
+        ) }
         assertEquals(TransportState.Connected, transport.state.value)
         val text = withTimeout(15_000) { received.await() }
         assertTrue(text.contains("SMOKE-OK"), "banner missing: $text")
