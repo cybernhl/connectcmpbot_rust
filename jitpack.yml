@@ -12,12 +12,11 @@ before_install:
     for SDK in "$ANDROID_HOME" "$ANDROID_SDK_ROOT" /opt/android-sdk-linux "$HOME/.android"; do
       [ -n "$SDK" ] || continue
       mkdir -p "$SDK/platforms" 2>/dev/null || continue
-      if [ ! -d "$SDK/platforms/android-37" ]; then
-        unzip -q -o /tmp/platform-37.zip -d "$SDK/platforms" || continue
-        cp -r "$SDK/platforms/android-37.0" "$SDK/platforms/android-37" || continue
-        sed -i 's/android-37.0/android-37/g' "$SDK/platforms/android-37/package.xml" || true
-        sed -i 's/ApiLevel=37.0/ApiLevel=37/g' "$SDK/platforms/android-37/source.properties" || true
-      fi
+      rm -rf "$SDK/platforms/android-37" "$SDK/platforms/android-37.0"
+      unzip -q -o /tmp/platform-37.zip -d "$SDK/platforms" || continue
+      cp -r "$SDK/platforms/android-37.0" "$SDK/platforms/android-37" || continue
+      sed -i 's/ApiLevel=37.0/ApiLevel=37/g' "$SDK/platforms/android-37/source.properties" || true
+      grep ApiLevel "$SDK/platforms/android-37/source.properties" || true
       echo "SDK=$SDK"; ls "$SDK/platforms" || true
     done
 install:
