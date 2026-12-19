@@ -70,6 +70,18 @@ jobs:
           grep -E "RUSSH-SMOKE-(PASSWORD|PUBLICKEY)-OK|SMOKE-DEBUG|russh-ffi:|FAILED|tests completed" /tmp/build.log | head -20 | while IFS= read -r line; do echo "::notice::$line"; done
           exit $RC
 
+      # native 產物形態驗證：AAR jniLibs（arm64/x86_64）+ JVM jar 資源。
+      - name: Verify native artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          AAR=$(find shared-communication/build -name "*.aar" | head -1)
+          JAR=$(find shared-communication/build -path "*jvm*" -name "*.jar" | head -1)
+          echo "AAR=$AAR JAR=$JAR"
+          unzip -l "$AAR" | grep -E "jni/(arm64-v8a|x86_64)/librussh_ffi.so"
+          unzip -l "$JAR" | grep "native/linux-x86_64/librussh_ffi.so"
+          echo "::notice::native artifacts verified in AAR and JVM jar"
+
       # 驗證 JitPack 發布路徑：兩個 KMP library 都能 publishToMavenLocal。
       - name: Verify publishToMavenLocal (JitPack path)
         shell: bash
