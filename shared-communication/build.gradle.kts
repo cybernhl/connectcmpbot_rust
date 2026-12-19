@@ -118,9 +118,9 @@ val buildRusshNativeAndroid by tasks.registering(Exec::class) {
               "CC_${'$'}TARGET=${'$'}LINKER" \
               cargo build --release --target "${'$'}TARGET" \
                 --manifest-path "${russhFfiDir.file("Cargo.toml").asFile.absolutePath}"
-          mkdir -p "${generatedAndroidJniLibs.get().asFile.absolutePath}/${'$'}ABI"
+          mkdir -p "${generatedAndroidJniLibs.asFile.absolutePath}/${'$'}ABI"
           cp "${russhTargetDir.get().asFile.absolutePath}/${'$'}TARGET/release/librussh_ffi.so" \
-             "${generatedAndroidJniLibs.get().asFile.absolutePath}/${'$'}ABI/librussh_ffi.so"
+             "${generatedAndroidJniLibs.asFile.absolutePath}/${'$'}ABI/librussh_ffi.so"
         done
         """.trimIndent()
     )
