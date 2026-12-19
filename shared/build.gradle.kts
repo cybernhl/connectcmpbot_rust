@@ -47,9 +47,6 @@ kotlin {
 //    }
     
     sourceSets {
-        commonMain {
-            kotlin.srcDir("build/generated/ksp/metadata/commonMain/kotlin")
-        }
         commonMain.dependencies {
 
             implementation(libs.kotlin.stdlib)
@@ -102,7 +99,6 @@ room {
 
 dependencies {
     // Room KMP: compiler 須 per-target 掛載，單一 ksp(...) 在 KMP 下不生效。
-    add("kspCommonMainMetadata", libs.androidx.room.compiler)
     add("kspAndroid", libs.androidx.room.compiler)
     add("kspJvm", libs.androidx.room.compiler)
 }
@@ -117,10 +113,5 @@ compose.resources {
     generateResClass = always
 }
 
-// KSP commonMain metadata 產物被各 target 的 KSP task 讀取，
-// 須明示相依（Kotlin 2.4 / Gradle 嚴格檢查 implicit dependency）。
-tasks.configureEach {
-    if (name.startsWith("ksp") && name != "kspCommonMainKotlinMetadata") {
-        dependsOn("kspCommonMainKotlinMetadata")
-    }
-}
+// Room KSP 只掛 per-target：commonMainMetadata 產物含 actual Impl，
+// 掛進 commonMain 會與 per-target 產物 Redeclaration（Kotlin 2.4 實測）。
