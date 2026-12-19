@@ -1,0 +1,36 @@
+[package]
+name = "russh-ffi"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "JNI bridge exposing russh (cybernhl fork) to shared-communication RusshTransport"
+
+[lib]
+name = "russh_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# 使用者 fork，已同步 upstream v0.66.2。default-features=false 避免 aws-lc-rs
+# 原生 C 建置（cross compile 陷阱），改 ring backend 並逐項加回演算法。
+russh = { git = "https://github.com/cybernhl/russh", rev = "783e717f416b0d57b4d85ffb64de6853fb519634", default-features = false, features = [
+    "flate2",
+    "ring",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "key-ecdsa",
+    "key-mldsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util"] }
+jni = "0.21"
+
+rand = { version = "0.10", features = ["thread_rng"] }
+
+[profile.release]
+opt-level = 2

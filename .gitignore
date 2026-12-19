@@ -152,3 +152,6 @@ target
 #KMP & CMP
 .kotlin
 *.podspec
+
+# russh-ffi Rust build output
+russh-ffi/target/

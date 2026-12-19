@@ -39,9 +39,106 @@ kotlin {
             implementation(libs.kotlinx.coroutines.core)
         }
 
+        // JVM 與 Android 共用的 JNI 層（RusshTransport）。iOS 之後走 cinterop，
+        // 不進這個 source set。
+        val jvmAndroidMain by creating {
+            dependsOn(commonMain.get())
+        }
+        jvmMain.get().dependsOn(jvmAndroidMain)
+        androidMain.get().dependsOn(jvmAndroidMain)
+
         commonTest.dependencies {
             implementation(libs.kotlin.test)
             implementation(libs.kotlinx.coroutines.test)
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// russh-ffi native 建置（Rust cdylib 經 JNI）
+//
+// - JVM：linux-x86_64 .so 進 jar 資源 /native/linux-x86_64/，RusshNative
+//   載入時解出到暫存檔。macOS/Windows 尚未建，載入時明確報不支援平台。
+// - Android：arm64-v8a + x86_64 .so 進 AAR jniLibs，System.loadLibrary 載入。
+// - 停用：-PrusshNative=false（只編 Kotlin 介面；RusshTransport 載入會失敗
+//   並明確報錯，不假裝可用）。
+// 需要 cargo（rustup）與 Android NDK（ANDROID_NDK_HOME 或 SDK 內 ndk/）。
+// ---------------------------------------------------------------------------
+
+val russhNativeEnabled: Boolean =
+    providers.gradleProperty("russhNative").map { it.toBoolean() }.getOrElse(true)
+val russhFfiDir = rootProject.layout.projectDirectory.dir("russh-ffi")
+val russhTargetDir = layout.buildDirectory.dir("russh-ffi-target")
+val generatedJvmNative = layout.buildDirectory.dir("generated/russhNative/jvmResources")
+val generatedAndroidJniLibs = layout.buildDirectory.dir("generated/russhNative/androidJniLibs")
+
+val buildRusshNativeJvm by tasks.registering(Exec::class) {
+    onlyIf { russhNativeEnabled }
+    inputs.dir(russhFfiDir.dir("src"))
+    inputs.file(russhFfiDir.file("Cargo.toml"))
+    outputs.dir(generatedJvmNative)
+    environment("CARGO_TARGET_DIR", russhTargetDir.get().asFile.absolutePath)
+    commandLine(
+        "cargo", "build", "--release",
+        "--manifest-path", russhFfiDir.file("Cargo.toml").asFile.absolutePath,
+    )
+    doLast {
+        val src = russhTargetDir.get().file("release/librussh_ffi.so").asFile
+        val dst = generatedJvmNative.get().file("native/linux-x86_64/librussh_ffi.so").asFile
+        dst.parentFile.mkdirs()
+        src.copyTo(dst, overwrite = true)
+    }
+}
+
+val buildRusshNativeAndroid by tasks.registering(Exec::class) {
+    onlyIf { russhNativeEnabled }
+    inputs.dir(russhFfiDir.dir("src"))
+    inputs.file(russhFfiDir.file("Cargo.toml"))
+    outputs.dir(generatedAndroidJniLibs)
+    environment("CARGO_TARGET_DIR", russhTargetDir.get().asFile.absolutePath)
+    // 以 NDK clang 為 linker/CC 逐 target cross compile。
+    commandLine(
+        "bash", "-euo", "pipefail", "-c", """
+        NDK="${'$'}{ANDROID_NDK_HOME:-${'$'}{ANDROID_NDK_ROOT:-}}"
+        if [ -z "${'$'}NDK" ]; then
+          SDK="${'$'}{ANDROID_HOME:-${'$'}{ANDROID_SDK_ROOT:-}}"
+          NDK=$(ls -d "${'$'}SDK"/ndk/* 2>/dev/null | sort -V | tail -1 || true)
+        fi
+        if [ -z "${'$'}NDK" ] || [ ! -d "${'$'}NDK" ]; then
+          echo "Android NDK not found (set ANDROID_NDK_HOME)" >&2; exit 1
+        fi
+        TOOLCHAIN="${'$'}NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+        for pair in "aarch64-linux-android arm64-v8a aarch64" "x86_64-linux-android x86_64 x86_64"; do
+          set -- ${'$'}pair
+          TARGET=${'$'}1; ABI=${'$'}2; CLANG_PREFIX=${'$'}3
+          rustup target add "${'$'}TARGET"
+          LINKER="${'$'}TOOLCHAIN/${'$'}{CLANG_PREFIX}-linux-android24-clang"
+          env "CARGO_TARGET_$(echo "${'$'}TARGET" | tr 'a-z-' 'A-Z_')_LINKER=${'$'}LINKER" \
+              "CC_${'$'}TARGET=${'$'}LINKER" \
+              cargo build --release --target "${'$'}TARGET" \
+                --manifest-path "${russhFfiDir.file("Cargo.toml").asFile.absolutePath}"
+          mkdir -p "${generatedAndroidJniLibs.get().asFile.absolutePath}/${'$'}ABI"
+          cp "${russhTargetDir.get().asFile.absolutePath}/${'$'}TARGET/release/librussh_ffi.so" \
+             "${generatedAndroidJniLibs.get().asFile.absolutePath}/${'$'}ABI/librussh_ffi.so"
+        done
+        """.trimIndent()
+    )
+}
+
+kotlin {
+    sourceSets {
+        jvmMain.get().resources.srcDir(generatedJvmNative)
+    }
+}
+
+tasks.named("processJvmMainResources") { dependsOn(buildRusshNativeJvm) }
+
+// Android jniLibs：AGP KMP library 的 android extension（若不存在則在 CI 揭露）。
+extensions.configure<com.android.build.api.dsl.LibraryExtension>("android") {
+    sourceSets.getByName("main").jniLibs.srcDir(generatedAndroidJniLibs)
+}
+tasks.configureEach {
+    if (name.contains("JniLib", ignoreCase = true) || name.startsWith("merge") && name.contains("Native")) {
+        dependsOn(buildRusshNativeAndroid)
     }
 }

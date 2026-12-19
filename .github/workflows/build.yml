@@ -23,6 +23,10 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v3
 
+      # russh-ffi native 建置需要 Rust（JVM .so + Android jniLibs cross compile）。
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
       # 階段1 驗證範圍：shared-communication 與 shared 的 JVM + Android 編譯。
       # assemble 會編兩個模組的全部 target（jvm jar + android aar）。
       # 不用 continue-on-error：紅就是紅。
@@ -38,6 +42,22 @@ jobs:
         run: |
           set -o pipefail
           ./gradlew :shared-communication:jvmTest --stacktrace 2>&1 | tee /tmp/test.log
+
+      # russh 真連線 smoke：起 russh_smoke_server，JVM 經 JNI 連入
+      # （password + publickey 外部簽名），驗證 banner/echo。
+      - name: Russh JNI smoke test (real connection)
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --release --manifest-path russh-ffi/Cargo.toml --bin russh_smoke_server 2>&1 | tee /tmp/smoke-build.log
+          ./russh-ffi/target/release/russh_smoke_server 2222 > /tmp/smoke-server.log 2>&1 &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID || true" EXIT
+          for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log && break; sleep 1; done
+          cat /tmp/smoke-server.log
+          RUSSH_SMOKE_PORT=2222 ./gradlew :shared-communication:jvmTest --tests "*RusshSmokeTest*" --stacktrace 2>&1 | tee /tmp/smoke.log
+          grep -E "RUSSH-SMOKE-(PASSWORD|PUBLICKEY)-OK" /tmp/smoke.log || \
+            grep -rhE "RUSSH-SMOKE-(PASSWORD|PUBLICKEY)-OK" shared-communication/build/test-results/ shared-communication/build/reports/ || true
 
       # 驗證 JitPack 發布路徑：兩個 KMP library 都能 publishToMavenLocal。
       - name: Verify publishToMavenLocal (JitPack path)
