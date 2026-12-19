@@ -13,7 +13,7 @@ plugins {
 // JitPack 發布：版號字母遞增（0.0.A 起步），正式版號由專案主人自己改。
 // JitPack 以 git tag 為版本，座標 com.github.cybernhl.connectcmpbot_rust:shared:<tag>。
 group = "com.github.cybernhl.connectcmpbot_rust"
-version = "0.0.A"
+version = "0.0.B"
 
 kotlin {
     jvmToolchain(17)
@@ -56,10 +56,10 @@ kotlin {
             implementation(libs.kotlinx.serialization.core)
             implementation(libs.kotlinx.serialization.json)
             implementation(libs.kotlinx.coroutines.core)
-            // 階段1: 通訊層切到 shared-communication（介面 + FakeTransport）。
-            // 原 :termlib / :russh-ffi / :cbssh_sshlib 根層不存在，已移除；
-            // termlib 型別暫以 org.connectbot.terminal stub 隔離（TODO 階段2 換真 termlib），
-            // russh 實作階段2 進 shared-communication，不再直接依賴。
+            // 通訊層在 shared-communication（介面 + FakeTransport）。
+            // termlib：common 抽象在 org.connectbot.terminal，Android actual
+            // 接真 termlib（見 androidMain），JVM 暫純文字 fallback。
+            // russh 實作下一批進 shared-communication。
             implementation(project(":shared-communication"))
 
             //UI
@@ -87,6 +87,9 @@ kotlin {
         }
 
         androidMain.dependencies {
+            // 真 termlib（Apache-2.0，libvterm native），版本與已同步
+            // connectbot fork 相同；只有 Android artifact，故只掛 androidMain。
+            implementation(libs.termlib)
             implementation(libs.androidx.room.sqlite.wrapper)
 //            implementation(libs.compose.uiToolingPreview)
         }

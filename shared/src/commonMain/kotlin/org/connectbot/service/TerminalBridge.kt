@@ -41,7 +41,11 @@ class TerminalBridge(
         initialRows = 24,
         initialCols = 80,
         onKeyboardInput = onKeyboardInput,
-        onBell = { _bellEvents.tryEmit(Unit) }
+        onBell = { _bellEvents.tryEmit(Unit) },
+        onProgressChange = { state, progress ->
+            _progressState.value =
+                if (state == ProgressState.HIDDEN) null else ProgressInfo(state, progress)
+        }
     )
 
     private var transport: AbsTransport? = null
