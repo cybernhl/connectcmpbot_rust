@@ -1,64 +1,39 @@
 package org.connectbot.transport
 
+import idv.neo.communication.CommunicationProtocol
+import idv.neo.communication.FakeTransport
+
 /**
  * Simplified Transport class for Compose Multiplatform.
  * Focuses on metadata needed by the UI and repositories.
+ *
+ * 階段 1：所有協定先以 shared-communication 的 FakeTransport 實作，
+ * 讓 UI 流程跑通。TODO(階段2): SSH 改由 russh 實作
+ * （idv.neo.communication 內的 RusshTransport），Telnet/Local 視需求再補真實作。
  */
 sealed class Transport {
-    abstract val protocolName: String
-    abstract val defaultPort: Int
-    abstract val usesNetwork: Boolean
+    abstract val protocol: CommunicationProtocol
+    val protocolName: String get() = protocol.protocolName
+    val defaultPort: Int get() = protocol.defaultPort
+    val usesNetwork: Boolean get() = protocol.usesNetwork
     abstract fun createInstance(): AbsTransport
 
     object Ssh : Transport() {
-        override val protocolName = "ssh"
-        override val defaultPort = 22
-        override val usesNetwork = true
-        override fun createInstance(): AbsTransport = RusshSSH()
+        override val protocol = CommunicationProtocol.SSH
+        override fun createInstance(): AbsTransport =
+            CommunicationTransportAdapter(FakeTransport(), protocol)
     }
 
     object Telnet : Transport() {
-        override val protocolName = "telnet"
-        override val defaultPort = 23
-        override val usesNetwork = true
-        override fun createInstance(): AbsTransport = object : AbsTransport() {
-            override suspend fun connect() {}
-            override fun read(buffer: ByteArray, offset: Int, length: Int): Int = 0
-            override fun write(buffer: ByteArray) {}
-            override fun write(c: Int) {}
-            override fun flush() {}
-            override fun close() {}
-            override fun setDimensions(columns: Int, rows: Int, width: Int, height: Int) {}
-            override fun isConnected(): Boolean = false
-            override fun isSessionOpen(): Boolean = false
-            override fun getDefaultPort(): Int = 23
-            override fun getDefaultNickname(username: String?, hostname: String?, port: Int): String = ""
-            override fun getSelectionArgs(uri: String, selection: MutableMap<String, String>) {}
-            override fun usesNetwork(): Boolean = true
-            override fun getLocalIpAddress(): String? = null
-        }
+        override val protocol = CommunicationProtocol.TELNET
+        override fun createInstance(): AbsTransport =
+            CommunicationTransportAdapter(FakeTransport(), protocol)
     }
 
     object Local : Transport() {
-        override val protocolName = "local"
-        override val defaultPort = 0
-        override val usesNetwork = false
-        override fun createInstance(): AbsTransport = object : AbsTransport() {
-            override suspend fun connect() {}
-            override fun read(buffer: ByteArray, offset: Int, length: Int): Int = 0
-            override fun write(buffer: ByteArray) {}
-            override fun write(c: Int) {}
-            override fun flush() {}
-            override fun close() {}
-            override fun setDimensions(columns: Int, rows: Int, width: Int, height: Int) {}
-            override fun isConnected(): Boolean = false
-            override fun isSessionOpen(): Boolean = false
-            override fun getDefaultPort(): Int = 0
-            override fun getDefaultNickname(username: String?, hostname: String?, port: Int): String = ""
-            override fun getSelectionArgs(uri: String, selection: MutableMap<String, String>) {}
-            override fun usesNetwork(): Boolean = false
-            override fun getLocalIpAddress(): String? = null
-        }
+        override val protocol = CommunicationProtocol.LOCAL
+        override fun createInstance(): AbsTransport =
+            CommunicationTransportAdapter(FakeTransport(), protocol)
     }
 
     companion object {

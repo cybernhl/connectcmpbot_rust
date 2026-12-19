@@ -77,24 +77,7 @@ dependencyResolutionManagement {
 }
 rootProject.name = "connectbot_cmp"
 
-
-
-
-//include(":sshlib_testapp")
-//phase1
-//include(":shared") //share UI level
-
-//phase1 application
-//include(":androidApp")
-//project(":androidApp").projectDir = File("./app/android")
-//include(":desktopApp")
-//project(":desktopApp").projectDir = File("./app/anddesktopApp")
-
-
-
-//phase2 --add russh let cmp kmp  use "rust ssh core "
-//include(":cbssh_sshlib")
-//include(":cbssh_sshlib_protocol")
-//include(":termlib")
-//include(":russh-ffi")
- 
+// 階段1: shared UI + 通訊層。app 殼在 AppDemo submodule（下一批嫁接），
+// russh / termlib 真實作在階段2，屆時再加模組，不要先 include 不存在的目錄。
+include(":shared")
+include(":shared-communication")

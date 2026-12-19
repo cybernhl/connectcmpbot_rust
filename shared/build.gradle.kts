@@ -41,17 +41,20 @@ kotlin {
 //    }
     
     sourceSets {
+        commonMain {
+            kotlin.srcDir("build/generated/ksp/metadata/commonMain/kotlin")
+        }
         commonMain.dependencies {
 
             implementation(libs.kotlin.stdlib)
             implementation(libs.kotlinx.serialization.core)
             implementation(libs.kotlinx.serialization.json)
             implementation(libs.kotlinx.coroutines.core)
-            implementation(libs.ktor.utils)
-            implementation(libs.slf4j.api)
-            implementation(project(":termlib"))
-            implementation(project(":russh-ffi"))
-            implementation(project(":cbssh_sshlib"))
+            // 階段1: 通訊層切到 shared-communication（介面 + FakeTransport）。
+            // 原 :termlib / :russh-ffi / :cbssh_sshlib 根層不存在，已移除；
+            // termlib 型別暫以 org.connectbot.terminal stub 隔離（TODO 階段2 換真 termlib），
+            // russh 實作階段2 進 shared-communication，不再直接依賴。
+            implementation(project(":shared-communication"))
 
             //UI
             implementation(compose.runtime)
@@ -89,7 +92,10 @@ room {
 }
 
 dependencies {
-    ksp(libs.androidx.room.compiler)
+    // Room KMP: compiler 須 per-target 掛載，單一 ksp(...) 在 KMP 下不生效。
+    add("kspCommonMainMetadata", libs.androidx.room.compiler)
+    add("kspAndroid", libs.androidx.room.compiler)
+    add("kspJvm", libs.androidx.room.compiler)
 }
 
 ksp {

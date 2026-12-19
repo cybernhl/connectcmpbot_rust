@@ -10,7 +10,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.connectbot.data.entity.Host
 import org.connectbot.data.repository.HostRepository
-import org.connectbot.terminal.TerminalEmulatorFactory
 
 val LocalTerminalManager = staticCompositionLocalOf<TerminalManager?> { null }
 
