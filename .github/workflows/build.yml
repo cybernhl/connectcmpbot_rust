@@ -27,6 +27,12 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Build russh-ffi (host, fail fast)
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --release --manifest-path russh-ffi/Cargo.toml --all-targets 2>&1 | tee /tmp/cargo.log
+
       # 階段1 驗證範圍：shared-communication 與 shared 的 JVM + Android 編譯。
       # assemble 會編兩個模組的全部 target（jvm jar + android aar）。
       # 不用 continue-on-error：紅就是紅。
@@ -34,7 +40,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          ./gradlew :shared-communication:assemble :shared:assemble --stacktrace 2>&1 | tee /tmp/build.log
+          ./gradlew :shared-communication:assemble :shared:assemble --stacktrace 2>&1 | tee /tmp/cargo.log /tmp/build.log
 
       # 通訊層單元測試（FakeTransport echo、SSH capability 不支援回報）。
       - name: Test shared-communication (JVM)
@@ -71,9 +77,9 @@ jobs:
         if: failure()
         shell: bash
         run: |
-          for f in /tmp/build.log /tmp/test.log /tmp/publish.log; do
+          for f in /tmp/cargo.log /tmp/build.log /tmp/test.log /tmp/publish.log; do
             [ -f "$f" ] || continue
-            { grep -E "^e: |error(\[|:)|FAILED|FAILURE:|not found|No such|What went wrong|Task .* not found|requires|compileSdk|minSdk|Dependency .* requires|issues were found" -A 4 "$f" || true; } | head -120 | while IFS= read -r line; do
+            { grep -E "^e: |error(\[|:)|FAILED|FAILURE:|not found|No such|What went wrong|Task .* not found|requires|compileSdk|minSdk|Dependency .* requires|issues were found" -A 4 "$f" || true; } | head -300 | while IFS= read -r line; do
               esc=$(printf '%s' "$line" | sed 's/%/%25/g')
               echo "::error::$esc"
             done
