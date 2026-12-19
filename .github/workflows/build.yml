@@ -31,6 +31,17 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            russh-ffi/target
+            shared-communication/build/russh-ffi-target
+          key: cargo-${{ hashFiles('russh-ffi/Cargo.toml') }}
+          restore-keys: cargo-
+
       - name: Build russh-ffi (host, fail fast)
         shell: bash
         run: |
