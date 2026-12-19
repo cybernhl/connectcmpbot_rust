@@ -66,7 +66,14 @@ jobs:
           trap "kill $SERVER_PID || true" EXIT
           for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log && break; sleep 1; done
           cat /tmp/smoke-server.log
-          RUSSH_SMOKE_PORT=2222 timeout 240 ./gradlew :shared-communication:jvmTest --tests "*RusshSmokeTest*" --console=plain --stacktrace 2>&1 | tee /tmp/smoke.log
+          set +e
+          RUSSH_SMOKE_PORT=2222 timeout 180 ./gradlew :shared-communication:jvmTest --tests "*RusshSmokeTest*" --console=plain --stacktrace 2>&1 | tee /tmp/smoke.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          echo "::notice::smoke gradle rc=$RC"
+          grep -hE "RUSSH-SMOKE|FAILED|PASSED|RuntimeException|authentication failed" /tmp/smoke.log | head -40 | while IFS= read -r line; do echo "::notice::$line"; done
+          grep -rhE "RUSSH-SMOKE|failure message" shared-communication/build/test-results/ 2>/dev/null | head -20 | while IFS= read -r line; do echo "::notice::$line"; done
+          exit $RC
           grep -E "RUSSH-SMOKE-(PASSWORD|PUBLICKEY)-OK" /tmp/smoke.log || \
             grep -rhE "RUSSH-SMOKE-(PASSWORD|PUBLICKEY)-OK" shared-communication/build/test-results/ shared-communication/build/reports/ || true
 
