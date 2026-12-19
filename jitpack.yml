@@ -7,4 +7,4 @@
 jdk:
   - openjdk21
 install:
-  - ./gradlew :shared-communication:publishToMavenLocal :shared:publishToMavenLocal -x test --console=plain
+  - ./gradlew :shared-communication:publishToMavenLocal :shared:publishToMavenLocal --console=plain
