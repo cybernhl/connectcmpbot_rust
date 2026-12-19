@@ -32,6 +32,13 @@ jobs:
           set -o pipefail
           ./gradlew :shared-communication:assemble :shared:assemble --stacktrace 2>&1 | tee /tmp/build.log
 
+      # 通訊層單元測試（FakeTransport echo、SSH capability 不支援回報）。
+      - name: Test shared-communication (JVM)
+        shell: bash
+        run: |
+          set -o pipefail
+          ./gradlew :shared-communication:jvmTest --stacktrace 2>&1 | tee /tmp/test.log
+
       # 驗證 JitPack 發布路徑：兩個 KMP library 都能 publishToMavenLocal。
       - name: Verify publishToMavenLocal (JitPack path)
         shell: bash
@@ -44,7 +51,7 @@ jobs:
         if: failure()
         shell: bash
         run: |
-          for f in /tmp/build.log /tmp/publish.log; do
+          for f in /tmp/build.log /tmp/test.log /tmp/publish.log; do
             [ -f "$f" ] || continue
             { grep -E "^e: |error:|FAILURE:|What went wrong|Task .* not found|requires|compileSdk|minSdk|Dependency .* requires|issues were found" -A 4 "$f" || true; } | head -120 | while IFS= read -r line; do
               esc=$(printf '%s' "$line" | sed 's/%/%25/g')

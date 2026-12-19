@@ -1,0 +1,423 @@
+package idv.neo.communication
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+
+/**
+ * SSH 可插拔介面層。
+ *
+ * [CommunicationTransport] 是不分協定的 byte-stream 核心；本檔在其上加 SSH
+ * 專屬能力。介面取 cbssh（ConnectBot sshlib）與 russh 兩邊功能的聯集：
+ * 某個引擎沒有的功能以 [SshCapability] 標示缺席，呼叫時拋
+ * [UnsupportedSshFeature] 明確回報平台＋引擎＋功能，絕不假裝成功。
+ * UI 應先讀 [SshTransport.capabilities] 灰掉不支援的選項，例外是最後防線。
+ *
+ * 設計依據：cbssh vs russh 功能對照研究（2026-12-19）。
+ */
+
+/** SSH 引擎實作。 */
+enum class SshEngine {
+    /** ConnectBot 原本的 Kotlin sshlib（Android 先行，Desktop 待實測）。 */
+    CBSSH,
+
+    /** Rust russh（JVM/Android 經 JNI，iOS 經 cinterop）。 */
+    RUSSH,
+
+    /** 假實作：只有 byte-stream echo，SSH 專屬呼叫一律不支援。 */
+    FAKE,
+}
+
+/** 執行平台。 */
+enum class SshPlatform {
+    ANDROID,
+    DESKTOP,
+    IOS,
+}
+
+/** 目前平台，由各 target 的 actual 提供。 */
+expect val currentSshPlatform: SshPlatform
+
+/**
+ * SSH 功能聯集（cbssh ∪ russh）。
+ *
+ * 注意部分功能可在介面層組合補上（例如 russh 的 JUMP_HOST 可用
+ * direct-tcpip 組合、FORWARD_DYNAMIC_SOCKS5 可自寫 SOCKS server），
+ * 補上後實作才可把該項列入 capabilities。
+ */
+enum class SshCapability {
+    JUMP_HOST,
+    PROXY_SOCKS,
+    PROXY_HTTP,
+    IP_VERSION_SELECT,
+    AUTH_PASSWORD,
+    AUTH_PUBLICKEY,
+    AUTH_KEYBOARD_INTERACTIVE,
+    AUTH_EXTERNAL_AGENT,
+    AUTH_CERTIFICATE,
+    AUTH_FIDO2_SK,
+    AUTH_PIV,
+    AUTH_GSSAPI,
+    AGENT_FORWARDING,
+    HOSTKEY_CERTIFICATE,
+    HOSTKEY_UPDATE_LEARNING,
+    CRYPTO_POLICY_PRESET,
+    ALGORITHM_ORDER,
+    CHANNEL_EXEC,
+    CHANNEL_SUBSYSTEM,
+    CHANNEL_ENV,
+    CHANNEL_SIGNAL,
+    FORWARD_LOCAL,
+    FORWARD_REMOTE,
+    FORWARD_DYNAMIC_SOCKS5,
+    FORWARD_UNIX_SOCKET,
+    X11_FORWARDING,
+    SFTP,
+    COMPRESSION,
+    KEEPALIVE_CONFIG,
+    REKEY_CONFIG,
+    MULTI_CHANNEL,
+}
+
+/**
+ * 功能不支援的明確回報：帶齊平台、引擎、功能三件事，
+ * UI 可直接組訊息（例：「iOS 上 russh 引擎不支援 FIDO2 安全金鑰」）。
+ */
+class UnsupportedSshFeature(
+    val feature: SshCapability,
+    val engine: SshEngine,
+    val platform: SshPlatform,
+    val reason: String? = null,
+) : Exception(
+    buildString {
+        append("Unsupported SSH feature: feature=$feature engine=$engine platform=$platform")
+        if (reason != null) append(" ($reason)")
+    }
+)
+
+/** IP 版本選擇（cbssh 有，russh 無）。 */
+enum class IpVersion { AUTO, V4, V6 }
+
+/** 演算法政策 preset（cbssh 有，russh 只有演算法順序）。 */
+enum class CryptoPolicyPreset { DEFAULT, FUTURE, FIPS, LEGACY }
+
+/** 演算法順序（russh Preferred 形狀；cbssh 側轉譯）。空清單表示用引擎預設。 */
+data class AlgorithmOrder(
+    val kex: List<String> = emptyList(),
+    val hostKey: List<String> = emptyList(),
+    val cipher: List<String> = emptyList(),
+    val mac: List<String> = emptyList(),
+    val compression: List<String> = emptyList(),
+)
+
+/** Proxy 設定。兩引擎皆無內建 proxy 握手，實作層自備 transport 時才標 capability。 */
+sealed interface SshProxy {
+    data object None : SshProxy
+    data class Socks5(val host: String, val port: Int, val username: String? = null) : SshProxy
+    data class HttpConnect(val host: String, val port: Int, val username: String? = null) : SshProxy
+}
+
+/** Jump host 一跳。每跳認證走同一組 [SshCallbacks]，以 hostname/port 區分。 */
+data class JumpHost(
+    val hostname: String,
+    val port: Int = 22,
+    val username: String = "",
+)
+
+/**
+ * SSH 連線參數，擴充既有 [ConnectionConfig]。
+ * 密碼與私鑰不進 config，一律走 [SshCallbacks]。
+ */
+data class SshConnectionConfig(
+    val base: ConnectionConfig,
+    val jumpHosts: List<JumpHost> = emptyList(),
+    val proxy: SshProxy = SshProxy.None,
+    val ipVersion: IpVersion = IpVersion.AUTO,
+    val compression: Boolean = false,
+    /** null 表示用引擎預設；0 表示停用 keepalive。 */
+    val keepaliveIntervalMs: Long? = null,
+    /** rekey 時間門檻（毫秒）；null 表示用引擎預設。 */
+    val rekeyAfterMs: Long? = null,
+    /** rekey 資料量門檻（bytes）；null 表示用引擎預設。 */
+    val rekeyAfterBytes: Long? = null,
+    val cryptoPolicy: CryptoPolicyPreset? = null,
+    val algorithmOrder: AlgorithmOrder = AlgorithmOrder(),
+    /** 連線/handshake timeout（毫秒）；null 表示用引擎預設。 */
+    val connectTimeoutMs: Long? = null,
+) {
+    constructor(
+        hostname: String,
+        port: Int = 22,
+        username: String = "",
+        emulation: String = "xterm-256color",
+        columns: Int = 80,
+        rows: Int = 24,
+    ) : this(
+        base = ConnectionConfig(
+            protocol = CommunicationProtocol.SSH,
+            hostname = hostname,
+            port = port,
+            username = username,
+            emulation = emulation,
+            columns = columns,
+            rows = rows,
+        )
+    )
+}
+
+/** Host key 資訊。fingerprintSha256 必備，其餘格式引擎能算才填。 */
+data class HostKeyInfo(
+    val algorithm: String,
+    /** OpenSSH wire format 的 public key blob。 */
+    val encoded: ByteArray,
+    val fingerprintSha256: String,
+    val fingerprintMd5: String? = null,
+    val isCertificate: Boolean = false,
+) {
+    // ByteArray 需要手寫 equals/hashCode，data class 預設是 reference equality。
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is HostKeyInfo) return false
+        return algorithm == other.algorithm &&
+            encoded.contentEquals(other.encoded) &&
+            fingerprintSha256 == other.fingerprintSha256 &&
+            fingerprintMd5 == other.fingerprintMd5 &&
+            isCertificate == other.isCertificate
+    }
+
+    override fun hashCode(): Int {
+        var result = algorithm.hashCode()
+        result = 31 * result + encoded.contentHashCode()
+        result = 31 * result + fingerprintSha256.hashCode()
+        result = 31 * result + (fingerprintMd5?.hashCode() ?: 0)
+        result = 31 * result + isCertificate.hashCode()
+        return result
+    }
+}
+
+/** 認證金鑰種類。 */
+enum class AuthKeyKind {
+    PLAIN,
+    CERTIFICATE,
+    FIDO2_SK,
+    PIV,
+    AGENT,
+}
+
+/**
+ * 可用於認證的金鑰描述（不含私鑰材料）。
+ * 簽名一律經 [SshCallbacks.onSignatureRequest] 外包給 app，
+ * FIDO2/PIV/Keystore 生物辨識都走這條，引擎不持有私鑰。
+ */
+data class AuthKey(
+    /** 穩定識別碼（app 自訂，例如 keystore alias 或 DB id），回呼時原樣帶回。 */
+    val id: String,
+    val algorithm: String,
+    val publicKeyBlob: ByteArray,
+    val kind: AuthKeyKind = AuthKeyKind.PLAIN,
+    val comment: String? = null,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is AuthKey) return false
+        return id == other.id &&
+            algorithm == other.algorithm &&
+            publicKeyBlob.contentEquals(other.publicKeyBlob) &&
+            kind == other.kind &&
+            comment == other.comment
+    }
+
+    override fun hashCode(): Int {
+        var result = id.hashCode()
+        result = 31 * result + algorithm.hashCode()
+        result = 31 * result + publicKeyBlob.contentHashCode()
+        result = 31 * result + kind.hashCode()
+        result = 31 * result + (comment?.hashCode() ?: 0)
+        return result
+    }
+}
+
+/** Keyboard-interactive 的單一 prompt。 */
+data class KeyboardInteractivePrompt(
+    val text: String,
+    val echo: Boolean,
+)
+
+/** 演算法政策警告（cbssh 有，russh 不呼叫）。 */
+data class PolicyWarning(
+    val code: String,
+    val message: String,
+)
+
+/**
+ * 認證與 host key 回呼。形狀取 cbssh 回呼式為主：
+ * russh 的 authenticate_* 方法呼叫由實作層驅動成回呼狀態機。
+ * 所有方法皆 suspend，app 可在此跳 UI 問使用者。
+ */
+interface SshCallbacks {
+    /** 驗證 host key。回傳 false 中止連線。帶 hostname/port（jump 時為該跳）。 */
+    suspend fun verifyHostKey(hostname: String, port: Int, key: HostKeyInfo): Boolean
+
+    /** hostkeys 擴充學習/移除通知（HOSTKEY_UPDATE_LEARNING）。 */
+    suspend fun onHostKeysUpdated(added: List<HostKeyInfo>, removed: List<HostKeyInfo>) {}
+
+    /** 伺服器宣告的認證方式。 */
+    suspend fun onAuthMethodsAvailable(methods: Set<String>) {}
+
+    /** 需要密碼時呼叫。回傳 null 表示放棄此方式。 */
+    suspend fun onPasswordNeeded(hostname: String, username: String): String? = null
+
+    /** Keyboard-interactive 多 prompt。回傳 null 表示放棄。 */
+    suspend fun onKeyboardInteractive(
+        hostname: String,
+        name: String?,
+        instruction: String?,
+        prompts: List<KeyboardInteractivePrompt>,
+    ): List<String>? = null
+
+    /** 列出可嘗試的 publickey 認證金鑰。 */
+    suspend fun onPublicKeysNeeded(hostname: String, username: String): List<AuthKey> = emptyList()
+
+    /**
+     * 簽名外包：引擎給待簽資料，app 用對應金鑰簽名後回傳 signature blob。
+     * 回傳 null 表示無法簽名（例如使用者取消生物辨識）。
+     */
+    suspend fun onSignatureRequest(key: AuthKey, dataToSign: ByteArray): ByteArray? = null
+
+    /** 認證 banner。 */
+    suspend fun onBanner(message: String) {}
+
+    /** 演算法政策警告（僅 cbssh 呼叫）。 */
+    suspend fun onAlgorithmPolicyWarning(warning: PolicyWarning) {}
+}
+
+/** 預設全拒絕的 callbacks，測試與 smoke 用。 */
+object RejectAllSshCallbacks : SshCallbacks {
+    override suspend fun verifyHostKey(hostname: String, port: Int, key: HostKeyInfo): Boolean = false
+}
+
+/**
+ * Agent forwarding 的本機 agent（cbssh AgentProvider 形狀）。
+ * russh 側把 agent channel relay 到同一 provider，兩引擎共用 app 的 key 管理。
+ */
+interface SshAgentProvider {
+    suspend fun identities(): List<AuthKey>
+    suspend fun sign(key: AuthKey, dataToSign: ByteArray): ByteArray?
+}
+
+/** Channel 結束資訊。 */
+sealed interface SshExit {
+    data class Status(val exitStatus: Int) : SshExit
+    data class Signal(val signalName: String, val coreDumped: Boolean, val message: String) : SshExit
+}
+
+/** 連線資訊回報（協商結果）。引擎能給多少填多少。 */
+data class SshConnectionInfo(
+    val engine: SshEngine,
+    val platform: SshPlatform,
+    val kexAlgorithm: String? = null,
+    val hostKeyAlgorithm: String? = null,
+    val cipherAlgorithm: String? = null,
+    val macAlgorithm: String? = null,
+    val compressionAlgorithm: String? = null,
+    val postQuantumKex: Boolean = false,
+    val remoteSshVersion: String? = null,
+    val policyWarnings: List<PolicyWarning> = emptyList(),
+)
+
+/**
+ * SSH channel。主終端機 channel 的 stdout 對映回
+ * [CommunicationTransport.incoming]，維持 UI 層零改動。
+ */
+interface SshChannel {
+    val stdout: SharedFlow<ByteArray>
+    val stderr: SharedFlow<ByteArray>
+    val exitInfo: Deferred<SshExit?>
+
+    suspend fun requestPty(
+        term: String,
+        columns: Int,
+        rows: Int,
+        widthPx: Int = 0,
+        heightPx: Int = 0,
+    )
+
+    fun resize(columns: Int, rows: Int, widthPx: Int = 0, heightPx: Int = 0)
+
+    suspend fun requestShell()
+    suspend fun exec(command: String)
+    suspend fun requestSubsystem(name: String)
+    suspend fun setEnv(name: String, value: String)
+    suspend fun sendSignal(signalName: String)
+
+    fun write(data: ByteArray)
+    fun eof()
+    fun close()
+}
+
+/** Port forwarding 的 handle，close 後停止轉發。 */
+interface SshForwarding {
+    /** 實際綁定的本機/遠端 port（請求 0 時由系統/伺服器分配）。 */
+    val boundPort: Int
+    fun close()
+}
+
+/**
+ * SSH transport：在 byte-stream 核心上加 SSH 專屬能力。
+ *
+ * 主 session 的 shell 資料走 [CommunicationTransport.incoming]/[write]；
+ * [openChannel] 開額外 channel（MULTI_CHANNEL）。
+ */
+interface SshTransport : CommunicationTransport {
+    val engine: SshEngine
+    val platform: SshPlatform
+        get() = currentSshPlatform
+
+    /** 此實作在目前平台支援的功能集合。UI 先讀此集合灰掉不支援選項。 */
+    val capabilities: Set<SshCapability>
+
+    val connectionInfo: StateFlow<SshConnectionInfo?>
+
+    /** 主 session 結束資訊；未結束前未完成。 */
+    val exitInfo: Deferred<SshExit?>
+
+    fun supports(capability: SshCapability): Boolean = capability in capabilities
+
+    /** 不支援時拋 [UnsupportedSshFeature]（帶平台+引擎+功能）。 */
+    fun requireCapability(capability: SshCapability) {
+        if (capability !in capabilities) {
+            throw UnsupportedSshFeature(capability, engine, platform)
+        }
+    }
+
+    /** 以 SSH 參數與回呼連線並開主 shell channel。 */
+    suspend fun connect(config: SshConnectionConfig, callbacks: SshCallbacks)
+
+    suspend fun openChannel(): SshChannel
+
+    suspend fun forwardLocal(
+        bindAddress: String = "127.0.0.1",
+        bindPort: Int,
+        destHost: String,
+        destPort: Int,
+    ): SshForwarding
+
+    suspend fun forwardRemote(
+        bindAddress: String = "",
+        bindPort: Int,
+        destHost: String,
+        destPort: Int,
+    ): SshForwarding
+
+    suspend fun forwardDynamic(
+        bindAddress: String = "127.0.0.1",
+        bindPort: Int,
+    ): SshForwarding
+
+    suspend fun requestX11(singleConnection: Boolean = false)
+    suspend fun requestAgentForwarding(provider: SshAgentProvider)
+}
+
+/** 已完成（null）的 exitInfo，給 fake/stub 用。 */
+internal fun completedExitInfo(): Deferred<SshExit?> = CompletableDeferred(null)

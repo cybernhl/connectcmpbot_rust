@@ -1,5 +1,6 @@
 package idv.neo.communication
 
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -11,13 +12,23 @@ import kotlinx.coroutines.flow.asStateFlow
  * 假的 transport 實作：不連任何網路，connect 後送出 banner，
  * 之後 write 進來的 bytes 原樣 echo 回去。
  *
- * 用途：階段 1 讓 shared UI 在沒有 russh / cbssh 的情況下先跑通
- * HostList → Console → 打字 echo 的流程。階段 2 由 russh 實作取代，
- * 本類別保留給測試與 UI 預覽使用。
+ * 用途：讓 shared UI 在沒有 russh / cbssh 的情況下先跑通
+ * HostList → Console → 打字 echo 的流程，並保留給測試與 UI 預覽使用。
+ *
+ * 同時實作 [SshTransport]：capabilities 為空集合，所有 SSH 專屬呼叫
+ * 一律拋 [UnsupportedSshFeature]（engine=FAKE），絕不假裝成功。
  */
 class FakeTransport(
     private val banner: String = DEFAULT_BANNER,
-) : CommunicationTransport {
+) : SshTransport {
+
+    override val engine: SshEngine = SshEngine.FAKE
+    override val capabilities: Set<SshCapability> = emptySet()
+
+    private val _connectionInfo = MutableStateFlow<SshConnectionInfo?>(null)
+    override val connectionInfo: StateFlow<SshConnectionInfo?> = _connectionInfo.asStateFlow()
+
+    override val exitInfo: Deferred<SshExit?> = completedExitInfo()
 
     private val _state = MutableStateFlow(TransportState.Disconnected)
     override val state: StateFlow<TransportState> = _state.asStateFlow()
@@ -59,6 +70,51 @@ class FakeTransport(
         if (_state.value == TransportState.Closed) return
         _state.value = TransportState.Closed
         config = null
+    }
+
+    // ---- SshTransport：SSH 專屬能力全不支援，明確拋例外 ----
+
+    override suspend fun connect(config: SshConnectionConfig, callbacks: SshCallbacks) {
+        // echo 路徑可走，但不假裝做了 SSH 認證/host key 驗證。
+        connect(config.base)
+    }
+
+    override suspend fun openChannel(): SshChannel {
+        requireCapability(SshCapability.MULTI_CHANNEL)
+        error("unreachable")
+    }
+
+    override suspend fun forwardLocal(
+        bindAddress: String,
+        bindPort: Int,
+        destHost: String,
+        destPort: Int,
+    ): SshForwarding {
+        requireCapability(SshCapability.FORWARD_LOCAL)
+        error("unreachable")
+    }
+
+    override suspend fun forwardRemote(
+        bindAddress: String,
+        bindPort: Int,
+        destHost: String,
+        destPort: Int,
+    ): SshForwarding {
+        requireCapability(SshCapability.FORWARD_REMOTE)
+        error("unreachable")
+    }
+
+    override suspend fun forwardDynamic(bindAddress: String, bindPort: Int): SshForwarding {
+        requireCapability(SshCapability.FORWARD_DYNAMIC_SOCKS5)
+        error("unreachable")
+    }
+
+    override suspend fun requestX11(singleConnection: Boolean) {
+        requireCapability(SshCapability.X11_FORWARDING)
+    }
+
+    override suspend fun requestAgentForwarding(provider: SshAgentProvider) {
+        requireCapability(SshCapability.AGENT_FORWARDING)
     }
 
     companion object {
