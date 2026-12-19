@@ -21,7 +21,7 @@ use std::time::Duration;
 use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JObjectArray, JString, JValue};
 use jni::sys::{jboolean, jint, jlong};
 use jni::{JNIEnv, JavaVM};
-use russh::auth::AuthResult;
+use russh::client::AuthResult;
 use russh::client::{self, KeyboardInteractiveAuthResponse};
 use russh::keys::{HashAlg, PublicKeyOrCertificate};
 use russh::{ChannelMsg, Disconnect};
@@ -347,7 +347,7 @@ impl client::Handler for Handler {
     async fn kex_done(
         &mut self,
         _shared_secret: Option<&[u8]>,
-        names: &russh::negotiation::Names,
+        names: &russh::Names,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         self.callbacks.on_connection_info(
@@ -381,7 +381,7 @@ struct CallbackSigner {
     key_id: String,
 }
 
-impl russh::auth::Signer for CallbackSigner {
+impl russh::Signer for CallbackSigner {
     type Error = SignError;
 
     fn auth_sign(
