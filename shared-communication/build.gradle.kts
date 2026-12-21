@@ -73,22 +73,75 @@ val generatedJvmNative = layout.buildDirectory.dir("generated/russhNative/jvmRes
 // AGP KMP library 慣例：src/androidMain/jniLibs 會進 AAR；cargo 產物寫這裡（gitignore）。
 val generatedAndroidJniLibs = layout.projectDirectory.dir("src/androidMain/jniLibs")
 
-val buildRusshNativeJvm by tasks.registering(Exec::class) {
+val buildRusshNativeJvm by tasks.registering {
     notCompatibleWithConfigurationCache("cargo native build captures script paths")
     onlyIf { russhNativeEnabled }
     inputs.dir(russhFfiDir.dir("src"))
     inputs.file(russhFfiDir.file("Cargo.toml"))
     outputs.dir(generatedJvmNative)
-    environment("CARGO_TARGET_DIR", russhTargetDir.get().asFile.absolutePath)
-    commandLine(
-        "cargo", "build", "--release",
-        "--manifest-path", russhFfiDir.file("Cargo.toml").asFile.absolutePath,
-    )
+
     doLast {
-        val src = russhTargetDir.get().file("release/librussh_ffi.so").asFile
-        val dst = generatedJvmNative.get().file("native/linux-x86_64/librussh_ffi.so").asFile
-        dst.parentFile.mkdirs()
-        src.copyTo(dst, overwrite = true)
+        val targetDir = russhTargetDir.get().asFile.absolutePath
+        val manifestPath = russhFfiDir.file("Cargo.toml").asFile.absolutePath
+
+        val targets = listOf(
+            Triple("x86_64-pc-windows-msvc", "russh_ffi.dll", "windows-x86_64"),
+            Triple("x86_64-unknown-linux-gnu", "librussh_ffi.so", "linux-x86_64"),
+            Triple("aarch64-unknown-linux-gnu", "librussh_ffi.so", "linux-aarch64"),
+            Triple("x86_64-apple-darwin", "librussh_ffi.dylib", "macos-x86_64"),
+            Triple("aarch64-apple-darwin", "librussh_ffi.dylib", "macos-aarch64")
+        )
+
+        for ((target, libFile, subDir) in targets) {
+            try {
+                ProcessBuilder("rustup", "target", "add", target)
+                    .inheritIO()
+                    .start()
+                    .waitFor()
+
+                val pb = ProcessBuilder("cargo", "build", "--release", "--target", target, "--manifest-path", manifestPath)
+                pb.environment()["CARGO_TARGET_DIR"] = targetDir
+                pb.inheritIO()
+                val exitCode = pb.start().waitFor()
+
+                if (exitCode == 0) {
+                    val src = File(targetDir, "$target/release/$libFile")
+                    val dst = generatedJvmNative.get().file("native/$subDir/$libFile").asFile
+                    if (src.exists()) {
+                        dst.parentFile.mkdirs()
+                        src.copyTo(dst, overwrite = true)
+                        println("Successfully built and packaged $libFile for $subDir")
+                    }
+                }
+            } catch (e: Exception) {
+                println("Could not build for target $target: ${e.message}")
+            }
+        }
+
+        // Host fallback build
+        try {
+            val pb = ProcessBuilder("cargo", "build", "--release", "--manifest-path", manifestPath)
+            pb.environment()["CARGO_TARGET_DIR"] = targetDir
+            pb.inheritIO()
+            if (pb.start().waitFor() == 0) {
+                val osName = System.getProperty("os.name").lowercase()
+                val osArch = System.getProperty("os.arch").lowercase()
+                val arch = if (osArch == "aarch64" || osArch == "arm64") "aarch64" else "x86_64"
+                val (libFileName, osFolder) = when {
+                    osName.contains("windows") -> Pair("russh_ffi.dll", "windows-$arch")
+                    osName.contains("mac") -> Pair("librussh_ffi.dylib", "macos-$arch")
+                    else -> Pair("librussh_ffi.so", "linux-$arch")
+                }
+                val src = File(targetDir, "release/$libFileName")
+                val dst = generatedJvmNative.get().file("native/$osFolder/$libFileName").asFile
+                if (src.exists()) {
+                    dst.parentFile.mkdirs()
+                    src.copyTo(dst, overwrite = true)
+                }
+            }
+        } catch (e: Exception) {
+            println("Host cargo build failed: ${e.message}")
+        }
     }
 }
 
@@ -110,17 +163,31 @@ val buildRusshNativeAndroid by tasks.registering(Exec::class) {
         if [ -z "${'$'}NDK" ] || [ ! -d "${'$'}NDK" ]; then
           echo "Android NDK not found (set ANDROID_NDK_HOME)" >&2; exit 1
         fi
-        TOOLCHAIN="${'$'}NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+        HOST_TAG=""
+        case "${'$'}(uname -s)" in
+          Linux*)     HOST_TAG="linux-x86_64";;
+          Darwin*)    HOST_TAG="darwin-x86_64";;
+          CYGWIN*|MINGW*|MSYS*) HOST_TAG="windows-x86_64";;
+          *)          HOST_TAG="linux-x86_64";;
+        esac
+        if [ ! -d "${'$'}NDK/toolchains/llvm/prebuilt/${'$'}HOST_TAG" ]; then
+          HOST_TAG=$(ls -1 "${'$'}NDK/toolchains/llvm/prebuilt" | head -1)
+        fi
+        TOOLCHAIN="${'$'}NDK/toolchains/llvm/prebuilt/${'$'}HOST_TAG/bin"
+        EXE_EXT=""
+        case "${'$'}(uname -s)" in
+          CYGWIN*|MINGW*|MSYS*) EXE_EXT=".cmd";;
+        esac
         for pair in "aarch64-linux-android arm64-v8a aarch64" "x86_64-linux-android x86_64 x86_64"; do
           set -- ${'$'}pair
           TARGET=${'$'}1; ABI=${'$'}2; CLANG_PREFIX=${'$'}3
           rustup target add "${'$'}TARGET"
-          LINKER="${'$'}TOOLCHAIN/${'$'}{CLANG_PREFIX}-linux-android24-clang"
+          LINKER="${'$'}TOOLCHAIN/${'$'}{CLANG_PREFIX}-linux-android24-clang${'$'}EXE_EXT"
           env "CARGO_TARGET_$(echo "${'$'}TARGET" | tr 'a-z-' 'A-Z_')_LINKER=${'$'}LINKER" \
               "CC_${'$'}TARGET=${'$'}LINKER" \
-              "AR_${'$'}TARGET=${'$'}TOOLCHAIN/llvm-ar" \
-              "RANLIB_${'$'}TARGET=${'$'}TOOLCHAIN/llvm-ranlib" \
-              "TARGET_CC=${'$'}LINKER" "TARGET_AR=${'$'}TOOLCHAIN/llvm-ar" \
+              "AR_${'$'}TARGET=${'$'}TOOLCHAIN/llvm-ar${'$'}EXE_EXT" \
+              "RANLIB_${'$'}TARGET=${'$'}TOOLCHAIN/llvm-ranlib${'$'}EXE_EXT" \
+              "TARGET_CC=${'$'}LINKER" "TARGET_AR=${'$'}TOOLCHAIN/llvm-ar${'$'}EXE_EXT" \
               cargo build --release --target "${'$'}TARGET" \
                 --manifest-path "${russhFfiDir.file("Cargo.toml").asFile.absolutePath}"
           mkdir -p "${generatedAndroidJniLibs.asFile.absolutePath}/${'$'}ABI"
