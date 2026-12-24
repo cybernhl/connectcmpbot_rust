@@ -30,5 +30,7 @@ before_install:
   - |
     curl -sL https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-msvcrt-ubuntu-22.04-x86_64.tar.xz | tar -xJ -C /tmp
     /tmp/llvm-mingw-20261215-msvcrt-ubuntu-22.04-x86_64/bin/x86_64-w64-mingw32-gcc --version | head -1
+          # rustc windows-gnu 傳 -lgcc_eh/-lgcc，llvm-mingw 無此檔（runtime 由 clang 提供）：補空 archive
+          for lib in libgcc.a libgcc_eh.a; do /tmp/llvm-mingw-20261215-msvcrt-ubuntu-22.04-x86_64/bin/llvm-ar rcs /tmp/llvm-mingw-20261215-msvcrt-ubuntu-22.04-x86_64/x86_64-w64-mingw32/lib/$lib; done
 install:
   - export PATH="/tmp/llvm-mingw-20261215-msvcrt-ubuntu-22.04-x86_64/bin:/tmp/zig-linux-x86_64-0.13.0:/tmp/cargo-zigbuild-x86_64-unknown-linux-gnu:$HOME/.cargo/bin:$PATH" && ./gradlew :shared-communication:publishToMavenLocal :shared:publishToMavenLocal -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain
