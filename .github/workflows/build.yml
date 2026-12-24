@@ -95,7 +95,12 @@ jobs:
             unzip -l "$JAR" | grep -q "$entry" || { echo "::error::JVM jar 缺 $entry"; unzip -l "$JAR" | grep native/ || true; exit 1; }
             echo "jar contains $entry"
           done
-          echo "::notice::native artifacts verified: AAR jniLibs + JVM jar 三平台五 target"
+          # JNI symbol 必須真的 export（windows-gnu zigbuild 曾 dll 載入但 symbol 缺失）
+          for f in shared-communication/build/generated/russhNative/jvmResources/native/*/russh_ffi.dll shared-communication/build/generated/russhNative/jvmResources/native/*/*.dylib shared-communication/build/generated/russhNative/jvmResources/native/*/*.so; do
+            grep -aq "Java_idv_neo_communication_russh_RusshNative_connect" "$f" || { echo "::error::$f 缺 JNI connect symbol"; exit 1; }
+            echo "JNI symbol ok: $f"
+          done
+          echo "::notice::native artifacts verified: AAR jniLibs + JVM jar 三平台五 target + JNI symbols"
 
       # 上傳產物供檢查（先前只有 JitPack publish、CI 無 artifact 無法驗證）。
       - name: Upload native + jar artifacts
@@ -131,6 +136,7 @@ jobs:
             msg=$({ grep -E "^e: |Execution failed|Caused by|error(\[|:)|FAILED|FAILURE:|not found|No such|What went wrong|Process .* finished|requires|issues were found" -A 6 "$f" || true; } | tail -100 | sed 's/%/%25/g' | paste -sd'|' - | sed 's/|/%0A/g')
             [ -n "$msg" ] && echo "::error file=$f::$msg"
           done
+          exit 0
 
   # Windows / macOS 載入驗證：用 Linux cross 產出的 dll/dylib（prebuilt），
   # 在真 Windows/macOS runner 上跑 russh 真連線 smoke，證明 shipped native 能載入。
@@ -214,8 +220,10 @@ jobs:
         if: failure()
         shell: bash
         run: |
+          set +e
           for f in /tmp/test.log test.log smoke-server.log; do
             [ -f "$f" ] || continue
             msg=$(grep -E "FAILED|FAILURE|error|Error|Exception|UnsatisfiedLink" -A 4 "$f" | tail -60 | sed 's/%/%25/g' | paste -sd'|' - | sed 's/|/%0A/g')
             [ -n "$msg" ] && echo "::error file=$f::$msg"
           done
+          exit 0

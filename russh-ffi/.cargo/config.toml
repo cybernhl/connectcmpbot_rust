@@ -1,0 +1,4 @@
+# cargo-zigbuild cross Windows (gnu) 時 JNI #[no_mangle] symbol 預設不 export，
+# dll 載入成功但 UnsatisfiedLinkError。強制 export all symbols 修復。
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-arg=-Wl,--export-all-symbols"]
