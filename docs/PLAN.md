@@ -1,7 +1,7 @@
 # connectcmpbot_rust 主計畫
 
 最後更新：2026-12-20
-狀態：階段 0、1 完成；階段 2 真 termlib（Android，0.0.K）與 SSH 可插拔介面 + russh JNI 引擎（0.0.L，CI 真連線 smoke 驗證 password/publickey、JitPack 發布含 native .so、AppDemo 已 depend）完成。Cbssh 引擎、Desktop 真 termlib、iOS 待後續批次。
+狀態：階段 0、1 完成；階段 2 真 termlib（Android，0.0.K）與 SSH 可插拔介面 + russh JNI 引擎（0.0.N，JVM jar 三平台 native：windows dll/linux so/macos dylib 五 target，CI Windows/macOS runner 真連線 smoke 通過、JitPack 產物實下載驗證、AppDemo 已 depend；0.0.M 因 JitPack 無 sudo/apt 燒掉勿 depend）完成。Cbssh 引擎、Desktop 真 termlib、iOS 待後續批次。
 
 ## 1. 目標
 
