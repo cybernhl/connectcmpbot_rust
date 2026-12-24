@@ -38,9 +38,13 @@ jobs:
         with:
           version: 0.13.0
 
-      - name: Install mingw-w64 (Windows dll cross)
+      # llvm-mingw tarball（免 apt，JitPack 同路線）：windows-gnu dll linker。
+      - name: Install llvm-mingw (Windows dll cross)
         shell: bash
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64 && x86_64-w64-mingw32-gcc --version | head -1
+        run: |
+          curl -sL https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz | tar -xJ -C /tmp
+          echo "/tmp/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64/bin" >> "$GITHUB_PATH"
+          /tmp/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64/bin/x86_64-w64-mingw32-gcc --version | head -1
 
       - name: Install cargo-zigbuild
         uses: taiki-e/install-action@v2
