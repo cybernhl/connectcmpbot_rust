@@ -39,8 +39,9 @@ jobs:
           version: 0.13.0
 
       - name: Install cargo-zigbuild
-        shell: bash
-        run: pip install --quiet cargo-zigbuild && cargo zigbuild --version
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
 
       - name: Cache cargo
         uses: actions/cache@v4
