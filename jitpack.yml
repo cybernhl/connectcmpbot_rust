@@ -28,7 +28,7 @@ before_install:
     curl -sL https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.25.1/cargo-zigbuild-x86_64-unknown-linux-gnu.tar.xz | tar -xJ -C /tmp
     ls /tmp/zig-linux-x86_64-0.13.0/zig /tmp/cargo-zigbuild-x86_64-unknown-linux-gnu/cargo-zigbuild
   - |
-    curl -sL https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz | tar -xJ -C /tmp
-    /tmp/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64/bin/x86_64-w64-mingw32-gcc --version | head -1
+    curl -sL https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-msvcrt-ubuntu-22.04-x86_64.tar.xz | tar -xJ -C /tmp
+    /tmp/llvm-mingw-20261215-msvcrt-ubuntu-22.04-x86_64/bin/x86_64-w64-mingw32-gcc --version | head -1
 install:
-  - export PATH="/tmp/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64/bin:/tmp/zig-linux-x86_64-0.13.0:/tmp/cargo-zigbuild-x86_64-unknown-linux-gnu:$HOME/.cargo/bin:$PATH" && ./gradlew :shared-communication:publishToMavenLocal :shared:publishToMavenLocal -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain
+  - export PATH="/tmp/llvm-mingw-20261215-msvcrt-ubuntu-22.04-x86_64/bin:/tmp/zig-linux-x86_64-0.13.0:/tmp/cargo-zigbuild-x86_64-unknown-linux-gnu:$HOME/.cargo/bin:$PATH" && ./gradlew :shared-communication:publishToMavenLocal :shared:publishToMavenLocal -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain
