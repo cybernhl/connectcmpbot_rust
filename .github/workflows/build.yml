@@ -31,6 +31,17 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
+      # Linux cross 產 Windows .dll / macOS .dylib / linux-aarch64 .so：
+      # cargo-zigbuild 以 zig cc 為 linker，JitPack 同路線（jitpack.yml）。
+      - name: Set up Zig (cross native)
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: Install cargo-zigbuild
+        shell: bash
+        run: pip install --quiet cargo-zigbuild && cargo zigbuild --version
+
       - name: Cache cargo
         uses: actions/cache@v4
         with:
@@ -63,7 +74,7 @@ jobs:
           for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log && break; sleep 1; done
           cat /tmp/smoke-server.log
           set +e
-          RUSSH_SMOKE_PORT=2222 ./gradlew :shared-communication:assemble :shared:assemble :shared-communication:jvmTest --console=plain --stacktrace 2>&1 | tee /tmp/build.log
+          RUSSH_SMOKE_PORT=2222 ./gradlew :shared-communication:assemble :shared:assemble :shared-communication:jvmTest -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain --stacktrace 2>&1 | tee /tmp/build.log
           RC=${PIPESTATUS[0]}
           set -e
           echo "::notice::gradle rc=$RC"
@@ -79,15 +90,33 @@ jobs:
           JAR=$(find shared-communication/build -path "*jvm*" -name "*.jar" | head -1)
           echo "AAR=$AAR JAR=$JAR"
           unzip -l "$AAR" | grep -E "jni/(arm64-v8a|x86_64)/librussh_ffi.so"
-          unzip -l "$JAR" | grep "native/linux-x86_64/librussh_ffi.so"
-          echo "::notice::native artifacts verified in AAR and JVM jar"
+          for entry in native/windows-x86_64/russh_ffi.dll native/linux-x86_64/librussh_ffi.so native/linux-aarch64/librussh_ffi.so native/macos-x86_64/librussh_ffi.dylib native/macos-aarch64/librussh_ffi.dylib; do
+            unzip -l "$JAR" | grep -q "$entry" || { echo "::error::JVM jar 缺 $entry"; unzip -l "$JAR" | grep native/ || true; exit 1; }
+            echo "jar contains $entry"
+          done
+          echo "::notice::native artifacts verified: AAR jniLibs + JVM jar 三平台五 target"
+
+      # 上傳產物供檢查（先前只有 JitPack publish、CI 無 artifact 無法驗證）。
+      - name: Upload native + jar artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: russh-native-jvm
+          path: shared-communication/build/generated/russhNative/jvmResources/native/**
+          if-no-files-found: error
+
+      - name: Upload JVM jar artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-communication-jvm-jar
+          path: shared-communication/build/libs/*.jar
+          if-no-files-found: error
 
       # 驗證 JitPack 發布路徑：兩個 KMP library 都能 publishToMavenLocal。
       - name: Verify publishToMavenLocal (JitPack path)
         shell: bash
         run: |
           set -o pipefail
-          ./gradlew :shared-communication:publishToMavenLocal :shared:publishToMavenLocal --console=plain --stacktrace 2>&1 | tee /tmp/publish.log
+          ./gradlew :shared-communication:publishToMavenLocal :shared:publishToMavenLocal -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain --stacktrace 2>&1 | tee /tmp/publish.log
 
       # 失敗時把錯誤摘要打成 annotation，未登入也查得到原因（log 本身要登入）。
       - name: Surface failure summary
@@ -99,5 +128,93 @@ jobs:
             # 單一 annotation（%0A 換行）避免每步 annotation 上限吃掉後段；
             # 取尾段，真正的 FAILURE 細節在 log 後面。
             msg=$({ grep -E "^e: |Execution failed|Caused by|error(\[|:)|FAILED|FAILURE:|not found|No such|What went wrong|Process .* finished|requires|issues were found" -A 6 "$f" || true; } | tail -100 | sed 's/%/%25/g' | paste -sd'|' - | sed 's/|/%0A/g')
+            [ -n "$msg" ] && echo "::error file=$f::$msg"
+          done
+
+  # Windows / macOS 載入驗證：用 Linux cross 產出的 dll/dylib（prebuilt），
+  # 在真 Windows/macOS runner 上跑 russh 真連線 smoke，證明 shipped native 能載入。
+  smoke-cross:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            required: windows-x86_64
+            server: russh-ffi/target/release/russh_smoke_server.exe
+          - os: macos-latest
+            required: macos-aarch64
+            server: russh-ffi/target/release/russh_smoke_server
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Download cross native artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: russh-native-jvm
+          path: prebuilt
+
+      - name: List prebuilt native
+        shell: bash
+        run: find prebuilt -type f | sort
+
+      # smoke server 在 host 上建（server 本身不是驗證對象，client dll/dylib 才是）。
+      - name: Build smoke server (host)
+        shell: bash
+        run: cargo build --release --manifest-path russh-ffi/Cargo.toml --bin russh_smoke_server
+
+      - name: Run russh smoke with cross native (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -o pipefail
+          ./${{ matrix.server }} 2222 > /tmp/smoke-server.log 2>&1 &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID || true" EXIT
+          for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log && break; sleep 1; done
+          RUSSH_SMOKE_PORT=2222 ./gradlew :shared-communication:jvmTest -PrusshNativePrebuiltDir=$GITHUB_WORKSPACE/prebuilt -PrusshNativeRequired=${{ matrix.required }} --console=plain --stacktrace 2>&1 | tee /tmp/test.log
+          grep -E "RUSSH-SMOKE-(PASSWORD|PUBLICKEY)-OK" /tmp/test.log
+
+      - name: Run russh smoke with cross native (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $server = Start-Process -FilePath "${{ matrix.server }}" -ArgumentList "2222" -RedirectStandardOutput smoke-server.log -RedirectStandardError smoke-server.err -PassThru -NoNewWindow
+          try {
+            for ($i=0; $i -lt 30; $i++) {
+              if ((Test-Path smoke-server.log) -and (Select-String -Path smoke-server.log -Pattern "SMOKE-SERVER-LISTENING" -Quiet)) { break }
+              Start-Sleep -Seconds 1
+            }
+            Get-Content smoke-server.log -ErrorAction SilentlyContinue
+            $env:RUSSH_SMOKE_PORT = "2222"
+            .\gradlew.bat :shared-communication:jvmTest "-PrusshNativePrebuiltDir=$env:GITHUB_WORKSPACE/prebuilt" "-PrusshNativeRequired=${{ matrix.required }}" --console=plain --stacktrace 2>&1 | Tee-Object -FilePath test.log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Select-String -Path test.log -Pattern "RUSSH-SMOKE-PASSWORD-OK" -Quiet)) { Write-Host "::error::windows smoke 未見 PASSWORD-OK"; exit 1 }
+            Write-Host "::notice::windows cross dll smoke OK"
+          } finally {
+            Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Surface failure summary
+        if: failure()
+        shell: bash
+        run: |
+          for f in /tmp/test.log test.log smoke-server.log; do
+            [ -f "$f" ] || continue
+            msg=$(grep -E "FAILED|FAILURE|error|Error|Exception|UnsatisfiedLink" -A 4 "$f" | tail -60 | sed 's/%/%25/g' | paste -sd'|' - | sed 's/|/%0A/g')
             [ -n "$msg" ] && echo "::error file=$f::$msg"
           done

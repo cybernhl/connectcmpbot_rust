@@ -9,7 +9,7 @@ plugins {
 // JitPack 發布：版號字母遞增（0.0.A 起步），正式版號由專案主人自己改。
 // JitPack 以 git tag 為版本，座標 com.github.cybernhl.connectcmpbot_rust:shared-communication:<tag>。
 group = "com.github.cybernhl.connectcmpbot_rust"
-version = "0.0.L"
+version = "0.0.M"
 
 kotlin {
     jvmToolchain(17)
@@ -57,8 +57,9 @@ kotlin {
 // ---------------------------------------------------------------------------
 // russh-ffi native 建置（Rust cdylib 經 JNI）
 //
-// - JVM：linux-x86_64 .so 進 jar 資源 /native/linux-x86_64/，RusshNative
-//   載入時解出到暫存檔。macOS/Windows 尚未建，載入時明確報不支援平台。
+// - JVM：三平台 native 進 jar 資源 /native/<os>-<arch>/（linux .so、
+//   windows .dll、macos .dylib，x86_64+aarch64），RusshNative 依 OS/arch
+//   解出載入。Linux/JitPack 以 cargo-zigbuild cross 產齊五個 target。
 // - Android：arm64-v8a + x86_64 .so 進 AAR jniLibs，System.loadLibrary 載入。
 // - 停用：-PrusshNative=false（只編 Kotlin 介面；RusshTransport 載入會失敗
 //   並明確報錯，不假裝可用）。
@@ -73,74 +74,106 @@ val generatedJvmNative = layout.buildDirectory.dir("generated/russhNative/jvmRes
 // AGP KMP library 慣例：src/androidMain/jniLibs 會進 AAR；cargo 產物寫這裡（gitignore）。
 val generatedAndroidJniLibs = layout.projectDirectory.dir("src/androidMain/jniLibs")
 
+// JVM native 目標清單：(rust target, lib 檔名, jar 內子目錄)。
+// -PrusshNativeCross=zigbuild 時 Windows 改 gnu target 以 zig cross compile
+// （Linux/JitPack 環境產 dll/dylib 的路線）；預設 host 建置用 msvc/darwin。
+// -PrusshNativeRequired=windows-x86_64,macos-aarch64,... 指定必須成功的子目錄，
+// 缺任一就讓 build 失敗（不靜默吞掉）；未指定時只要求 host 平台。
+// -PrusshNativePrebuiltDir=<dir>：直接複製 <dir>/native/** 進 jar 資源、不跑 cargo
+// （CI 用 Linux cross 產物在 Windows/macOS runner 上驗證載入）。
+val russhNativeCross: String? = providers.gradleProperty("russhNativeCross").orNull
+val russhNativePrebuiltDir: String? = providers.gradleProperty("russhNativePrebuiltDir").orNull
+val russhJvmTargets = listOf(
+    Triple(
+        if (russhNativeCross == "zigbuild") "x86_64-pc-windows-gnu" else "x86_64-pc-windows-msvc",
+        "russh_ffi.dll", "windows-x86_64"
+    ),
+    Triple("x86_64-unknown-linux-gnu", "librussh_ffi.so", "linux-x86_64"),
+    Triple("aarch64-unknown-linux-gnu", "librussh_ffi.so", "linux-aarch64"),
+    Triple("x86_64-apple-darwin", "librussh_ffi.dylib", "macos-x86_64"),
+    Triple("aarch64-apple-darwin", "librussh_ffi.dylib", "macos-aarch64")
+)
+val russhHostSubDir: String = run {
+    val osName = System.getProperty("os.name").lowercase()
+    val osArch = System.getProperty("os.arch").lowercase()
+    val arch = if (osArch == "aarch64" || osArch == "arm64") "aarch64" else "x86_64"
+    when {
+        osName.contains("windows") -> "windows-$arch"
+        osName.contains("mac") -> "macos-$arch"
+        else -> "linux-$arch"
+    }
+}
+val russhNativeRequired: Set<String> =
+    providers.gradleProperty("russhNativeRequired").orNull
+        ?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet()
+        ?: setOf(russhHostSubDir)
+
 val buildRusshNativeJvm by tasks.registering {
     notCompatibleWithConfigurationCache("cargo native build captures script paths")
     onlyIf { russhNativeEnabled }
     inputs.dir(russhFfiDir.dir("src"))
     inputs.file(russhFfiDir.file("Cargo.toml"))
+    if (russhNativePrebuiltDir != null) inputs.dir(russhNativePrebuiltDir)
     outputs.dir(generatedJvmNative)
 
     doLast {
+        val outNative = generatedJvmNative.get().dir("native").asFile
+        outNative.deleteRecursively()
+
+        if (russhNativePrebuiltDir != null) {
+            val prebuiltRoot = File(russhNativePrebuiltDir)
+            val srcNative = File(prebuiltRoot, "native").takeIf { it.isDirectory } ?: prebuiltRoot
+            check(srcNative.isDirectory) { "russhNativePrebuiltDir 不存在: $prebuiltRoot" }
+            srcNative.copyRecursively(outNative, overwrite = true)
+            val missing = russhNativeRequired.filter { sub ->
+                outNative.resolve(sub).listFiles().isNullOrEmpty()
+            }
+            check(missing.isEmpty()) { "prebuilt native 缺 required 平台: $missing (dir=$srcNative)" }
+            println("russh native: copied prebuilt ${outNative.walkTopDown().filter { it.isFile }.map { it.relativeTo(outNative).path }.toList()}")
+            return@doLast
+        }
+
         val targetDir = russhTargetDir.get().asFile.absolutePath
         val manifestPath = russhFfiDir.file("Cargo.toml").asFile.absolutePath
+        val failures = mutableListOf<String>()
 
-        val targets = listOf(
-            Triple("x86_64-pc-windows-msvc", "russh_ffi.dll", "windows-x86_64"),
-            Triple("x86_64-unknown-linux-gnu", "librussh_ffi.so", "linux-x86_64"),
-            Triple("aarch64-unknown-linux-gnu", "librussh_ffi.so", "linux-aarch64"),
-            Triple("x86_64-apple-darwin", "librussh_ffi.dylib", "macos-x86_64"),
-            Triple("aarch64-apple-darwin", "librussh_ffi.dylib", "macos-aarch64")
-        )
-
-        for ((target, libFile, subDir) in targets) {
+        for ((target, libFile, subDir) in russhJvmTargets) {
+            val required = subDir in russhNativeRequired
+            // 非 required 且非 host 的 target 在本機環境多半 cross 不了，
+            // 只在 zigbuild cross 模式或 required 時才嘗試，避免本機 build 變慢。
+            if (!required && russhNativeCross != "zigbuild") continue
             try {
-                ProcessBuilder("rustup", "target", "add", target)
-                    .inheritIO()
-                    .start()
-                    .waitFor()
-
-                val pb = ProcessBuilder("cargo", "build", "--release", "--target", target, "--manifest-path", manifestPath)
+                ProcessBuilder("rustup", "target", "add", target).inheritIO().start().waitFor()
+                val cmd = if (russhNativeCross == "zigbuild") {
+                    listOf("cargo", "zigbuild", "--release", "--target", target, "--manifest-path", manifestPath)
+                } else {
+                    listOf("cargo", "build", "--release", "--target", target, "--manifest-path", manifestPath)
+                }
+                val pb = ProcessBuilder(cmd)
                 pb.environment()["CARGO_TARGET_DIR"] = targetDir
                 pb.inheritIO()
                 val exitCode = pb.start().waitFor()
-
-                if (exitCode == 0) {
-                    val src = File(targetDir, "$target/release/$libFile")
-                    val dst = generatedJvmNative.get().file("native/$subDir/$libFile").asFile
-                    if (src.exists()) {
-                        dst.parentFile.mkdirs()
-                        src.copyTo(dst, overwrite = true)
-                        println("Successfully built and packaged $libFile for $subDir")
-                    }
+                val src = File(targetDir, "$target/release/$libFile")
+                if (exitCode == 0 && src.exists()) {
+                    val dst = File(outNative, "$subDir/$libFile")
+                    dst.parentFile.mkdirs()
+                    src.copyTo(dst, overwrite = true)
+                    println("russh native: built $libFile for $subDir")
+                } else {
+                    failures += "$subDir ($target exit=$exitCode exists=${src.exists()})"
+                    println("russh native: FAILED $subDir target=$target exit=$exitCode")
                 }
             } catch (e: Exception) {
-                println("Could not build for target $target: ${e.message}")
+                failures += "$subDir ($target ${e.message})"
+                println("russh native: FAILED $subDir target=$target: ${e.message}")
             }
         }
 
-        // Host fallback build
-        try {
-            val pb = ProcessBuilder("cargo", "build", "--release", "--manifest-path", manifestPath)
-            pb.environment()["CARGO_TARGET_DIR"] = targetDir
-            pb.inheritIO()
-            if (pb.start().waitFor() == 0) {
-                val osName = System.getProperty("os.name").lowercase()
-                val osArch = System.getProperty("os.arch").lowercase()
-                val arch = if (osArch == "aarch64" || osArch == "arm64") "aarch64" else "x86_64"
-                val (libFileName, osFolder) = when {
-                    osName.contains("windows") -> Pair("russh_ffi.dll", "windows-$arch")
-                    osName.contains("mac") -> Pair("librussh_ffi.dylib", "macos-$arch")
-                    else -> Pair("librussh_ffi.so", "linux-$arch")
-                }
-                val src = File(targetDir, "release/$libFileName")
-                val dst = generatedJvmNative.get().file("native/$osFolder/$libFileName").asFile
-                if (src.exists()) {
-                    dst.parentFile.mkdirs()
-                    src.copyTo(dst, overwrite = true)
-                }
-            }
-        } catch (e: Exception) {
-            println("Host cargo build failed: ${e.message}")
+        val missingRequired = russhNativeRequired.filter { sub ->
+            outNative.resolve(sub).listFiles().isNullOrEmpty()
+        }
+        check(missingRequired.isEmpty()) {
+            "russh native required 平台建置失敗: $missingRequired; failures=$failures"
         }
     }
 }
