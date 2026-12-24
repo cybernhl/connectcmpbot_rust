@@ -144,13 +144,22 @@ val buildRusshNativeJvm by tasks.registering {
             if (!required && russhNativeCross != "zigbuild") continue
             try {
                 ProcessBuilder("rustup", "target", "add", target).inheritIO().start().waitFor()
-                val cmd = if (russhNativeCross == "zigbuild") {
+                // Windows dll 不走 zigbuild：zig cc cross 的 dll 不 export
+                // #[no_mangle] JNI symbol（已知問題，載入成功但 UnsatisfiedLinkError）。
+                // 改 mingw-w64 gcc linker（apt gcc-mingw-w64-x86-64）產 windows-gnu dll。
+                val useMingw = russhNativeCross == "zigbuild" && subDir.startsWith("windows")
+                val cmd = if (russhNativeCross == "zigbuild" && !useMingw) {
                     listOf("cargo", "zigbuild", "--release", "--target", target, "--manifest-path", manifestPath)
                 } else {
                     listOf("cargo", "build", "--release", "--target", target, "--manifest-path", manifestPath)
                 }
                 val pb = ProcessBuilder(cmd)
                 pb.environment()["CARGO_TARGET_DIR"] = targetDir
+                if (useMingw) {
+                    pb.environment()["CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER"] = "x86_64-w64-mingw32-gcc"
+                    pb.environment()["CC_x86_64_pc_windows_gnu"] = "x86_64-w64-mingw32-gcc"
+                    pb.environment()["AR_x86_64_pc_windows_gnu"] = "x86_64-w64-mingw32-ar"
+                }
                 pb.inheritIO()
                 val exitCode = pb.start().waitFor()
                 val src = File(targetDir, "$target/release/$libFile")

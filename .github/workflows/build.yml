@@ -38,6 +38,10 @@ jobs:
         with:
           version: 0.13.0
 
+      - name: Install mingw-w64 (Windows dll cross)
+        shell: bash
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64 && x86_64-w64-mingw32-gcc --version | head -1
+
       - name: Install cargo-zigbuild
         uses: taiki-e/install-action@v2
         with:
