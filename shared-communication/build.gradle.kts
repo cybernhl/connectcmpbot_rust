@@ -160,6 +160,8 @@ val buildRusshNativeJvm by tasks.registering {
                     pb.environment()["CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER"] = "x86_64-w64-mingw32-gcc"
                     pb.environment()["CC_x86_64_pc_windows_gnu"] = "x86_64-w64-mingw32-gcc"
                     pb.environment()["AR_x86_64_pc_windows_gnu"] = "x86_64-w64-mingw32-ar"
+                    // llvm-mingw 的 unwind runtime 需明示連結（_Unwind_* symbol）
+                    pb.environment()["CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS"] = "-C link-arg=-lunwind"
                 }
                 val proc = pb.start()
                 val output = proc.inputStream.bufferedReader().readText()
