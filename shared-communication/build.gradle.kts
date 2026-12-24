@@ -154,14 +154,19 @@ val buildRusshNativeJvm by tasks.registering {
                     listOf("cargo", "build", "--release", "--target", target, "--manifest-path", manifestPath)
                 }
                 val pb = ProcessBuilder(cmd)
+                pb.redirectErrorStream(true)
                 pb.environment()["CARGO_TARGET_DIR"] = targetDir
                 if (useMingw) {
                     pb.environment()["CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER"] = "x86_64-w64-mingw32-gcc"
                     pb.environment()["CC_x86_64_pc_windows_gnu"] = "x86_64-w64-mingw32-gcc"
                     pb.environment()["AR_x86_64_pc_windows_gnu"] = "x86_64-w64-mingw32-ar"
                 }
-                pb.inheritIO()
-                val exitCode = pb.start().waitFor()
+                val proc = pb.start()
+                val output = proc.inputStream.bufferedReader().readText()
+                val exitCode = proc.waitFor()
+                if (exitCode != 0) {
+                    println("russh native cargo output tail ($subDir):\n" + output.lines().takeLast(40).joinToString("\n"))
+                }
                 val src = File(targetDir, "$target/release/$libFile")
                 if (exitCode == 0 && src.exists()) {
                     val dst = File(outNative, "$subDir/$libFile")
