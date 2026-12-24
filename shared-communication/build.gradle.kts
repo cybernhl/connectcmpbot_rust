@@ -165,7 +165,11 @@ val buildRusshNativeJvm by tasks.registering {
                 val output = proc.inputStream.bufferedReader().readText()
                 val exitCode = proc.waitFor()
                 if (exitCode != 0) {
-                    println("russh native cargo output tail ($subDir):\n" + output.lines().takeLast(40).joinToString("\n"))
+                    val errLines = output.lines().filter { l ->
+                        val t = l.lowercase()
+                        "error" in t || "undefined" in t || "cannot" in t || "failed" in t
+                    }.takeLast(25)
+                    println("russh native cargo error lines ($subDir):\n" + errLines.joinToString("\n"))
                 }
                 val src = File(targetDir, "$target/release/$libFile")
                 if (exitCode == 0 && src.exists()) {
