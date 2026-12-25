@@ -46,10 +46,10 @@ class ColorSchemeRepositoryImpl(
 
     override fun observeSchemeColors(schemeId: Long): Flow<IntArray> = if (schemeId < 0) {
         val presetIndex = (-(schemeId + 1).toInt()).coerceIn(0, ColorSchemePresets.builtInSchemes.size - 1)
-        flowOf(ColorSchemePresets.builtInSchemes[presetIndex].colors.clone())
+        flowOf(ColorSchemePresets.builtInSchemes[presetIndex].colors.copyOf())
     } else {
         colorSchemeDao.observeColors(schemeId).map { paletteEntries ->
-            val colors = ColorSchemePresets.default.colors.clone()
+            val colors = ColorSchemePresets.default.colors.copyOf()
             paletteEntries.forEach { entry ->
                 if (entry.colorIndex in 0..15) colors[entry.colorIndex] = entry.color
             }
@@ -73,10 +73,10 @@ class ColorSchemeRepositoryImpl(
     override suspend fun getSchemeColors(schemeId: Long): IntArray = when {
         schemeId < 0 -> {
             val presetIndex = (-(schemeId + 1).toInt()).coerceIn(0, ColorSchemePresets.builtInSchemes.size - 1)
-            ColorSchemePresets.builtInSchemes[presetIndex].colors.clone()
+            ColorSchemePresets.builtInSchemes[presetIndex].colors.copyOf()
         }
         else -> {
-            val colors = ColorSchemePresets.default.colors.clone()
+            val colors = ColorSchemePresets.default.colors.copyOf()
             colorSchemeDao.getColors(schemeId).forEach { colors[it.colorIndex] = it.color }
             colors
         }
