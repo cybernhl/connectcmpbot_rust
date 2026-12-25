@@ -1,0 +1,108 @@
+# connectcmpbot_rust 開發歷程
+
+本檔記錄專案發源發想、架構定案與各批里程碑，作為開發 history。
+發源討論只整理要點、不抄全文；與目前架構衝突之處只標註、不採用
+（使用者原話：「如果有干擾目前的就不要用，只是當作 history」）。
+目前計畫與狀態見 [PLAN.md](PLAN.md)。
+
+## 1. 發源發想（ChatGPT 討論兩串）
+
+### 1.1 Rust Terminal Integration（立項決策）
+
+- 連結：https://chatgpt.com/share/6b27f804-fc10-83ec-9262-876c956f2a7f
+  （頁面標示 6 月 23 日週二上午 1:17）
+- 動機：ConnectBot 的 sshlib/protocol/cbssh 介面不完整、維護普通；
+  真正要的不是整套 ConnectBot，而是 Android / Desktop / iOS 共用、
+  類似 CLI 的 SSH 介面。保留 ConnectBot 的 Compose Terminal View，
+  底層換 Rust，一次編譯多平台共用。
+- 定案路線（保守版，最終採用）：保留 termlib 改 CMP 做
+  Terminal Emulator + View，砍掉 sshlib/protocol，Rust 只做 SSH
+  transport，兩者以 byte stream 接線。
+- 排除：termlib + alacritty_terminal（兩套 emulator core 疊床架屋）；
+  ssh2-rs（綁 libssh2）；自包 libssh。SSH 首選 russh（純 Rust、async、
+  無 libssh2/OpenSSL 依賴、三平台可編）。
+- 接線：鍵盤輸入經 termlib 產生 ByteArray → russh channel.data；
+  遠端輸出經 russh ChannelMsg::Data → callback → terminal 寫入解析
+  ANSI/VT100，不轉字串、不在 Rust 做 emulator；resize 走
+  channel.window_change；流程 authenticate → request_pty
+  （xterm-256color）→ request_shell。
+- 修正誤解：同一份 Rust 原始碼需各平台分別編——Android .so（JNI）、
+  Desktop .dll/.so/.dylib（JNI）、iOS .a/.xcframework（C ABI，
+  iOS 不能用 JNI）。先做 MVP 只換 SSH 層，不同時動 emulator。
+
+### 1.2 KMP Terminal Input 使用（輸入層探索）
+
+- 連結：https://chatgpt.com/share/6b27f922-b800-83ec-bf10-67bf98594a1f
+  （頁面標示 4 月 9 日週四下午 9:26，起點為 isseikz/kmp-terminal-input
+  的使用問題，後續轉到 termlib 移植與三平台輸入）
+- 方向：termlib 移植 CMP，commonMain 放 TerminalView /
+  TerminalEmulator / ScreenBuffer / Renderer 與輸入事件模型，
+  平台層只留 IME、clipboard、JNI/FFI 橋接。
+- 輸入分工：文字輸入交平台 IME（不自己造 IME），控制鍵
+  （Ctrl、Esc、方向鍵、F1–F12）由 terminal 自己攔截轉 escape
+  sequence，Desktop 直接吃 KeyEvent，滑鼠/觸控（selection、
+  scrollback、paste）走 Compose pointer input。
+- 後段收斂：用 BasicTextField / TextFieldValue 承接 IME 與組字，
+  terminal 只消費文字變更與特殊鍵事件，避免手刻 InputConnection。
+- 移植成本主要來源：Android 專屬依賴（Context、ClipboardManager、
+  InputConnection、KeyEvent）；Renderer/Buffer/ANSI 可進 commonMain。
+- 讀取限制：此串早期數則回覆在 share 頁未渲染，結論由後續追問回推。
+
+### 1.3 與目前架構對照
+
+兩串與現況無衝突：現行架構即上述路線（termlib CMP + russh
+byte stream），再擴充 SSH 可插拔介面，把 cbssh 也納入 capability
+聯集，屬擴充而非推翻。輸入層（Desktop 焦點/IME）尚未實作，
+做 Desktop termlib 批次時參照 1.2。
+
+## 2. 架構定案
+
+- `shared` = shared UI（CMP，package `org.connectbot.*`），
+  `shared-communication` = 通訊層（package `idv.neo.communication`，
+  使用者自己的設計）。
+- app 宿主殼在 `cybernhl/AppDemo` 的 `connectbot` branch，
+  depend 本 repo 經 JitPack 發布的 library，不放 UI 邏輯。
+- SSH 可插拔：`SshTransport` byte-stream 核心 + `SshCapability`
+  聯集（約 30 項，取 cbssh 與 russh 聯集）；缺功能以
+  `UnsupportedSshFeature(feature, engine, platform)` 明確回報
+  不支援，絕不假裝成功，UI 先用 capabilities 灰掉選項。
+- 簽名一律經 `onSignatureRequest` 外包，引擎不持有私鑰。
+- 版號字母遞增（0.0.A、0.0.B…），正式版號由使用者定；
+  已推 tag 不覆寫，燒掉的版號勿 depend（見下）。
+
+## 3. 里程碑
+
+| 版號 | 內容 | 驗證 |
+|---|---|---|
+| 0.0.A | shared / shared-communication 拆分、FakeTransport echo、JitPack 首發；AppDemo 改 depend JitPack | library CI、JitPack、AppDemo CI 全綠 |
+| 0.0.B–0.0.J | **燒版勿 depend**：API 37 SDK minor 版號目錄查找失敗，JitPack 建置 Error | — |
+| 0.0.K | 真 termlib（Android，外部依賴 `org.connectbot:termlib:0.4.0`，common 抽象 + expect/actual）；工具鏈升 Kotlin 2.4.21 / AGP 9.1.0 / compileSdk 37.1 | 三邊 CI 綠，APK 含真終端機 |
+| 0.0.L | SSH 可插拔介面（SshTransport / 30 項 capability / UnsupportedSshFeature / SshCallbacks）+ russh JNI 引擎（password、publickey 外部簽名、keyboard-interactive、PTY shell、resize） | CI smoke 真連線通過，JitPack 產物實下載驗證，AppDemo 升版 CI 綠 |
+| 0.0.M | **燒版勿 depend**：JitPack 無 sudo/apt，native 建置失敗 | — |
+| 0.0.N | JVM jar 三平台 native（windows dll、linux x86_64/aarch64 so、macos x86_64/aarch64 dylib 五 target）；CI artifact 上傳與 jar 內容/JNI symbol 驗證；cross 產物在真 Windows/macOS runner 跑 russh smoke | CI 綠、JitPack 產物實下載含五 native、AppDemo 升版 CI 綠 |
+
+過程紀要：
+
+- 2026-12-19 立項與分階段定案（階段 0 文件、1 UI 拆 shared +
+  假 app 嫁接、2 Desktop/iOS + russh、3 兩 library 獨立發布）。
+- cbssh vs russh 對照研究：兩邊演算法等級相當，差異在周邊功能；
+  cbssh 獨有 jump chain、SOCKS5、FIDO2 sk-、agent forwarding、
+  crypto preset；russh 獨有外部 ssh-agent、OpenSSH cert、GSSAPI 等。
+  聯集介面據此設計。
+- 2026-12-20 專案一度遞延至 2027-01-02，2026-12-25 使用者提前
+  解除遞延，直接繼續。
+- JVM 三平台 native 的教訓：cross 失敗被 try/catch 吞掉會讓 jar
+  靜默缺 native；required target 失敗必須讓 CI 紅。zigbuild 的
+  Windows dll 不 export JNI symbol，改 mingw / llvm-mingw 路線。
+
+## 4. 未驗證 / 未做
+
+- Android 實機 russh 真連線與 termlib 渲染/輸入。
+- Desktop 真終端機（目前純文字 fallback）、Desktop shell 操作與
+  焦點/IME 細節、Desktop 打包發行；macOS x86_64 dylib 與
+  linux-aarch64 so 只驗生出 + symbol，未在對應架構載入。
+- iOS target 未開，cinterop + Rust staticlib C ABI 未動。
+- CbsshTransport 未實作（選 CBSSH 明確拋未實作）；forwarding /
+  X11 / agent / SFTP 等長尾 capability 介面已留，russh 實作拋不支援。
+- host key / password prompt UI 流程未接（callbacks 介面已備，
+  預設引擎仍 FAKE）。
