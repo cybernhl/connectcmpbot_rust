@@ -89,6 +89,8 @@ byte stream），再擴充 SSH 可插拔介面，把 cbssh 也納入 capability
 | 0.0.T | Desktop 開箱真連線（使用者實測連不上後修）：sshEngine 預設 FAKE 改 RUSSH + Host 列表可選引擎；Adapter 注入 SshCallbacks 接 PromptManager/ConsoleScreen 對話框（host key/password/keyboard-interactive）；密碼儲存接線（程序內記憶體不落盤）；連線錯誤顯示橫幅+終端機、reconnect 真重連 | CI run 96 build/android 綠（DESKTOP-CONNECT-TEST-OK/ERROR-OK marker gate）；JitPack ok。smoke-cross 被 0.0.U push 取代取消 |
 | 0.0.U | bridge 競態修復（openConnectionForHostId 改 suspend 同步建 bridge 綁 Transport 後回傳）+ known-hosts 記錄（首次 fingerprint 確認後寫 Room known_hosts，相同 key 免 prompt、變更 WARNING；除錯自動通過開關預設關）+ PromptManager 規格 API（requestPrompt/respondHostKey/respondPassword/respondKeyboardInteractive） | CI run 100 全綠（build markers termlib/connect/knownhosts/hostkey=1、android、Windows+macOS smoke-cross，notice `macOS cross cb_term dylib smoke OK`）；run 101 build/android/Windows 綠、macOS capacity 取消。JitPack ok 實下載 shared-jvm 3,178,841B 五 cb_term native、comm-jvm 13,792,636B 五 russh native。AppDemo 3f12e7f 升 0.0.U + main 顯式 RUSSH，CI run 27 全綠（Xvfb 渲染/鍵盤 echo + sshd 真連線 CONNECT-SMOKE-OK） |
 
+| 0.0.V | iOS 批：shared + shared-communication 開 iosArm64/iosSimulatorArm64（macOS host 才開）；russh-ffi 露 C ABI（cb_russh_*，JNI/cinterop 共用 callback trait 與 connect/auth 邏輯）Rust staticlib cinterop 接入，RusshTransport 移 commonMain、prompt 流程一致；cbssh iOS 明確拋 UnsupportedSshFeature（CBSSH/IOS）capabilities 空集合；終端機 iOS 用 libvterm staticlib + cb_term C ABI cinterop（Desktop 渲染/emulator 抽 libvtermMain 共用，非純 Kotlin emulator），IME sentinel 退格/雙擊貼上；russh 升使用者 fork v0.67.1（Config non-exhaustive 適配）；termlib fork 最新 0.4.0（Android only）、cbssh fork 最新 0.6.15 皆與現用相同無影響 | CI run 125：build/android-emulator/Windows smoke-cross 綠、ios job（macos-26，Xcode 26）全綠——cb_term host test、simulator test marker IOS-CAPABILITIES-OK/IOS-CBSSH-UNSUPPORTED-OK/IOS-RUSSH-SMOKE-OK（真連 host smoke server echo）/IOS-LIBVTERM-TEST-OK、iosArm64 編譯、Shared framework simulator+device link、macOS publishToMavenLocal iOS klib 四 artifact 驗證 + artifact 上傳；macOS smoke-cross 該 run capacity 取消（前 run 已綠）。JitPack 為 Linux 建置不含 iOS variant，iOS klib 以 macOS CI artifact 為證據，AppDemo iosApp sibling checkout 原始碼建 framework |
+
 過程紀要：
 
 - 2026-12-19 立項與分階段定案（階段 0 文件、1 UI 拆 shared +
@@ -116,7 +118,9 @@ byte stream），再擴充 SSH 可插拔介面，把 cbssh 也納入 capability
   Desktop shell 操作與打包發行未驗；selection、hyperlink 點擊、
   inline image 未接。macOS x86_64 dylib 與 linux-aarch64 so
   （russh 與 cb_term 皆然）只驗生出 + symbol，未在對應架構載入。
-- iOS target 未開，cinterop + Rust staticlib C ABI 未動。
+- iOS 真機、簽章/provisioning、App Store 未做未驗；IME 手感、
+  selection/hyperlink/inline image 未驗；JitPack 不含 iOS
+  variant（Linux 建置），iOS klib 僅 macOS CI artifact 證據。
 - cbssh 未接：X11、channel signal（sshlib 無 API）、proxy 連線、
   外部 ssh-agent 認證、PIV、GSSAPI、unix socket forwarding；
   SFTP sshlib 有但介面尚無形狀。cert host key 需 opt-in，
