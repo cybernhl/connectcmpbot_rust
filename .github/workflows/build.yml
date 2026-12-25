@@ -87,12 +87,13 @@ jobs:
           for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log && break; sleep 1; done
           cat /tmp/smoke-server.log
           set +e
-          RUSSH_SMOKE_PORT=2222 RUSSH_SMOKE_PORT2=2223 ./gradlew :shared-communication:assemble :shared:assemble :shared-communication:jvmTest -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain --stacktrace 2>&1 | tee /tmp/build.log
+          RUSSH_SMOKE_PORT=2222 RUSSH_SMOKE_PORT2=2223 ./gradlew :shared-communication:assemble :shared:assemble :shared-communication:jvmTest :shared:jvmTest -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain --stacktrace 2>&1 | tee /tmp/build.log
           RC=${PIPESTATUS[0]}
           set -e
           echo "::notice::gradle rc=$RC"
-          grep -E "(RUSSH|CBSSH)-SMOKE-[A-Z-]+-OK|CBSSH-SMOKE-INFO|SMOKE-DEBUG|russh-ffi:|FAILED|tests completed" /tmp/build.log | head -20 | while IFS= read -r line; do echo "::notice::$line"; done
+          grep -E "(RUSSH|CBSSH)-SMOKE-[A-Z-]+-OK|DESKTOP-TERMLIB-TEST-OK|CBSSH-SMOKE-INFO|SMOKE-DEBUG|russh-ffi:|FAILED|tests completed" /tmp/build.log | head -20 | while IFS= read -r line; do echo "::notice::$line"; done
           if [ $RC -eq 0 ]; then grep -q "CBSSH-SMOKE-JUMP-OK" /tmp/build.log || { echo "::error::cbssh jump smoke 未執行（缺 JUMP-OK）"; exit 1; }; fi
+          if [ $RC -eq 0 ]; then grep -q "DESKTOP-TERMLIB-TEST-OK" /tmp/build.log || { echo "::error::Desktop termlib JVM 測試未執行（缺 DESKTOP-TERMLIB-TEST-OK）"; exit 1; }; fi
           exit $RC
 
       # native 產物形態驗證：AAR jniLibs（arm64/x86_64）+ JVM jar 資源。
@@ -113,7 +114,13 @@ jobs:
             grep -aq "Java_idv_neo_communication_russh_RusshNative_connect" "$f" || { echo "::error::$f 缺 JNI connect symbol"; exit 1; }
             echo "JNI symbol ok: $f"
           done
-          echo "::notice::native artifacts verified: AAR jniLibs + JVM jar 三平台五 target + JNI symbols"
+          SHARED_JAR=$(find shared/build -path "*jvm*" -name "*.jar" | head -1)
+          echo "SHARED_JAR=$SHARED_JAR"
+          for cls in org/connectbot/terminal/ui/JvmTerminalEmulator.class org/connectbot/terminal/ui/VtSnapshot.class org/connectbot/terminal/ui/Terminal_jvmKt.class; do
+            unzip -l "$SHARED_JAR" | grep -q "$cls" || { echo "::error::shared JVM jar 缺 $cls"; unzip -l "$SHARED_JAR" | grep terminal || true; exit 1; }
+            echo "shared jar contains $cls"
+          done
+          echo "::notice::native artifacts verified: AAR jniLibs + JVM jar 三平台五 target + JNI symbols + Desktop termlib classes"
 
       # 上傳產物供檢查（先前只有 JitPack publish、CI 無 artifact 無法驗證）。
       - name: Upload native + jar artifacts

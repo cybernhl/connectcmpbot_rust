@@ -13,7 +13,7 @@ plugins {
 // JitPack 發布：版號字母遞增（0.0.A 起步），正式版號由專案主人自己改。
 // JitPack 以 git tag 為版本，座標 com.github.cybernhl.connectcmpbot_rust:shared:<tag>。
 group = "com.github.cybernhl.connectcmpbot_rust"
-version = "0.0.O"
+version = "0.0.P"
 
 kotlin {
     jvmToolchain(17)
