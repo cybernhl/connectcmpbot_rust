@@ -84,7 +84,10 @@ internal data class TermSnapshot(
 internal class LibvtermTerminalEmulator(
     initialRows: Int,
     initialCols: Int,
-    private val onKeyboardInput: (ByteArray) -> Unit,
+    // 注意不可命名 onKeyboardInput：與 TerminalCallbacks 的
+    // override fun onKeyboardInput 同名時，呼叫會解析到 override
+    // 自己遞迴，鍵盤輸出送不出去（CI run 93 DSR 測試抓到）。
+    private val keyboardInputCallback: (ByteArray) -> Unit,
     private val onBell: () -> Unit,
     private val onProgressChange: (ProgressState, Int) -> Unit = { _, _ -> },
 ) : TerminalEmulator, TerminalCallbacks {
@@ -140,7 +143,7 @@ internal class LibvtermTerminalEmulator(
     }
 
     override fun sendKeyboardInput(data: ByteArray) {
-        onKeyboardInput(data)
+        keyboardInputCallback(data)
     }
 
     override fun resize(columns: Int, rows: Int) {
@@ -311,7 +314,7 @@ internal class LibvtermTerminalEmulator(
 
     override fun onKeyboardInput(data: ByteArray): Int {
         // libvterm 產生的回應（DSR/DA/DECRQM 等）送回 transport。
-        pendingEvents += { onKeyboardInput(data) }
+        pendingEvents += { keyboardInputCallback(data) }
         return 0
     }
 

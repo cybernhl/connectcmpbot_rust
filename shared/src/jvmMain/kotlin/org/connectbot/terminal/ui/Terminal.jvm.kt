@@ -84,7 +84,7 @@ actual fun createTerminalEmulator(
 ): TerminalEmulator = LibvtermTerminalEmulator(
     initialRows = initialRows,
     initialCols = initialCols,
-    onKeyboardInput = onKeyboardInput,
+    keyboardInputCallback = onKeyboardInput,
     onBell = onBell,
     onProgressChange = onProgressChange,
 )

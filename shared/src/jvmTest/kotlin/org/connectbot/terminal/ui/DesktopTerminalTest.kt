@@ -26,7 +26,7 @@ class DesktopTerminalTest {
     ): LibvtermTerminalEmulator = LibvtermTerminalEmulator(
         initialRows = rows,
         initialCols = cols,
-        onKeyboardInput = { sent += it },
+        keyboardInputCallback = { sent += it },
         onBell = { bells += Unit },
     )
 
@@ -157,7 +157,7 @@ class DesktopTerminalTest {
         var progress: Pair<ProgressState, Int>? = null
         val e = LibvtermTerminalEmulator(
             initialRows = 4, initialCols = 10,
-            onKeyboardInput = { sent += it },
+            keyboardInputCallback = { sent += it },
             onBell = { bells += Unit },
             onProgressChange = { s, p -> progress = s to p },
         )
@@ -170,6 +170,9 @@ class DesktopTerminalTest {
         assertEquals(ProgressState.DEFAULT to 42, progress)
         e.feed("ab\u001B[6n")
         assertEquals("\u001B[1;3R", sent.last().decodeToString())
+        // 使用者鍵盤輸入也要真的送出（同名解析遞迴的回歸測試）
+        e.sendKeyboardInput("echo-hello\r".encodeToByteArray())
+        assertEquals("echo-hello\r", sent.last().decodeToString())
         // DECCKM / bracketed paste 經 nativeGetModes 讀回
         assertFalse(e.snapshot.value.applicationCursorKeys)
         assertFalse(e.snapshot.value.bracketedPaste)
