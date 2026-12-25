@@ -462,10 +462,18 @@ jobs:
           RC=${PIPESTATUS[0]}
           set -e
           echo "::notice::ios gradle rc=$RC"
-          grep -E "IOS-[A-Z-]+-OK|IOS-[A-Z-]+-SKIP|CB-TERM-HOST-TEST-OK|FAILED|tests completed" /tmp/ios-build.log | head -30 | while IFS= read -r line; do echo "::notice::$line"; done
+          # Kotlin/Native test stdout 不進 Gradle console，marker 在
+          # test-results 報告裡（XML system-out）；log 與報告一起找。
+          grep -rhE "IOS-[A-Z-]+-OK|IOS-[A-Z-]+-SKIP" /tmp/ios-build.log \
+            shared/build/test-results shared-communication/build/test-results 2>/dev/null \
+            | head -30 | while IFS= read -r line; do echo "::notice::$line"; done
+          find shared/build/test-results shared-communication/build/test-results -type f 2>/dev/null | head -20
           if [ $RC -eq 0 ]; then
             for marker in IOS-CAPABILITIES-OK IOS-CBSSH-UNSUPPORTED-OK IOS-RUSSH-SMOKE-OK IOS-LIBVTERM-TEST-OK; do
-              grep -q "$marker" /tmp/ios-build.log || { echo "::error::iOS marker 缺失: $marker（測試未執行或被跳過）"; exit 1; }
+              grep -rq "$marker" /tmp/ios-build.log shared/build/test-results \
+                shared-communication/build/test-results 2>/dev/null \
+                || { echo "::error::iOS marker 缺失: $marker（測試未執行或被跳過）"; exit 1; }
+              echo "::notice::iOS marker verified: $marker"
             done
           fi
           exit $RC
