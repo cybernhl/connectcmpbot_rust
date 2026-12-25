@@ -50,6 +50,8 @@ abstract class ConnectBotDatabase : RoomDatabase() {
 
 // The Room compiler generates the `actual` implementations.
 @Suppress("KotlinNoActualForExpect")
-expect object ConnectBotDatabaseConstructor : RoomDatabaseConstructor<ConnectBotDatabase>
+expect object ConnectBotDatabaseConstructor : RoomDatabaseConstructor<ConnectBotDatabase> {
+    override fun initialize(): ConnectBotDatabase
+}
 
 expect fun getDatabaseBuilder(): RoomDatabase.Builder<ConnectBotDatabase>

@@ -112,11 +112,6 @@ kotlin {
             }
         }
 
-        commonMain {
-            // Room KSP commonMainMetadata 產物（actual constructor/Impl）
-            kotlin.srcDir("build/generated/ksp/metadata/commonMain/kotlin")
-        }
-
         commonMain.dependencies {
 
             implementation(libs.kotlin.stdlib)
@@ -173,24 +168,23 @@ room {
 }
 
 dependencies {
-    // Room KMP 官方掛載：kspCommonMainMetadata 單一產 actual，
-    // 各 target 共用。per-target 掛載會使 publish 的
-    // compileCommonMainKotlinMetadata 找不到 actual 而失敗
-    // （macOS CI run 122 實證）；兩者並用則 Redeclaration。
-    add("kspCommonMainMetadata", libs.androidx.room.compiler)
+    // Room KMP: compiler per-target 掛載，actual 屬各 platform
+    // compilation；不要用 kspCommonMainMetadata（actual 進 commonMain
+    // 會與 expect 同 module 衝突，CI run 124 實證）。publish 的
+    // compileCommonMainKotlinMetadata 需要 expect object 明示
+    // initialize() 宣告（run 122 實證）。
+    add("kspAndroid", libs.androidx.room.compiler)
+    add("kspJvm", libs.androidx.room.compiler)
+    if (isMacHost) {
+        add("kspIosArm64", libs.androidx.room.compiler)
+        add("kspIosSimulatorArm64", libs.androidx.room.compiler)
+    }
 }
 
 ksp {
     arg("room.generateKotlin", "true")
 }
 
-// commonMain srcDir 指向 KSP metadata 產物，compile task 須明示相依，
-// 否則 Gradle implicit dependency 檢查失敗（CI run 123 實證）。
-tasks.configureEach {
-    if (name.startsWith("compile") && name.contains("Kotlin")) {
-        dependsOn("kspCommonMainKotlinMetadata")
-    }
-}
 
 compose.resources {
     publicResClass = true
@@ -198,7 +192,7 @@ compose.resources {
     generateResClass = always
 }
 
-// Room KSP 只掛 commonMainMetadata（見上方 dependencies 說明）。
+// Room KSP per-target（見上方 dependencies 說明）。
 
 // 測試輸出全開：Desktop termlib JVM 測試證據（DESKTOP-TERMLIB-TEST-OK）
 // 與失敗訊息直接進 CI log，CI 以 marker grep 確認測試真的有執行。
