@@ -84,7 +84,12 @@ kotlin {
         }
         jvmMain.get().dependsOn(libvtermMain)
         if (isMacHost) {
-            getByName("iosMain").dependsOn(libvtermMain)
+            // iosMain 由 default hierarchy template 在 target 建立後才
+            // 出現，sourceSets 設定階段 getByName 會找不到（macOS CI
+            // smoke-cross 實測）；by getting 延遲到 source set 建立時。
+            val iosMain by getting {
+                dependsOn(libvtermMain)
+            }
         }
 
         commonMain.dependencies {
