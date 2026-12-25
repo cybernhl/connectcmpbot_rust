@@ -48,6 +48,7 @@ import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextDecoration
@@ -211,7 +212,9 @@ internal fun LibvtermTerminal(
     var scrollOffset by remember { mutableIntStateOf(0) }
     // sentinel 前綴：iOS 軟體鍵盤在空欄位按退格不觸發 onValueChange，
     // 保持一個 sentinel 字元，退格刪掉它時才知道要送 DEL。
-    var imeValue by remember { mutableStateOf(TextFieldValue(IME_SENTINEL)) }
+    // 游標必須在 sentinel 之後，否則打字插在 sentinel 前會被誤判
+    // 為刪除送 DEL（AppDemo Xvfb smoke 實證，0.0.V 燒版原因）。
+    var imeValue by remember { mutableStateOf(TextFieldValue(IME_SENTINEL, selection = TextRange(IME_SENTINEL.length))) }
     // 已送出的 IME 文字前綴（含 sentinel）：onValueChange 只送增量，
     // 不每字清空 TextField（清空重設在 Desktop 有 race，首字會重複
     // 送出，AppDemo Xvfb smoke 實測 echo-hello 變 eecho-hello）。
@@ -459,7 +462,7 @@ internal fun LibvtermTerminal(
                             }
                             if (text.length > 1024) {
                                 imeCommitted = IME_SENTINEL
-                                imeValue = TextFieldValue(IME_SENTINEL)
+                                imeValue = TextFieldValue(IME_SENTINEL, selection = TextRange(IME_SENTINEL.length))
                             }
                         } else {
                             // 文字變短/前綴被刪：iOS 軟體鍵盤退格（Desktop
@@ -471,7 +474,7 @@ internal fun LibvtermTerminal(
                                 if (delKeyMode == DelKeyMode.Backspace) 0x08 else 0x7F
                             sendInput(ByteArray(deleted) { delByte })
                             imeCommitted = IME_SENTINEL
-                            imeValue = TextFieldValue(IME_SENTINEL)
+                            imeValue = TextFieldValue(IME_SENTINEL, selection = TextRange(IME_SENTINEL.length))
                         }
                     }
                 },
