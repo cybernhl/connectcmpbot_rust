@@ -86,6 +86,9 @@ byte stream），再擴充 SSH 可插拔介面，把 cbssh 也納入 capability
 | 0.0.R | Desktop IME 輸入改增量送出修首字重複（BasicTextField 每字清空重設在 Desktop 有 race） | CI run 90 build/android-emulator/Windows smoke-cross 綠、macOS smoke-cross 無 failure annotation；JitPack ok 實下載驗證同 Q；AppDemo connectbot d6faf54 升 0.0.R，CI run 24 成功：desktop-xvfb 鍵盤 echo OK（exact marker）、截圖相異顏色 809、screenshot artifact |
 | 0.0.S | 路線調整（2026-12-25 使用者定）：純 Kotlin VT emulator 抽到 `kotlin-terminal` branch 保留（自 0.0.R 4dba931），主線 Desktop 改回 libvterm JNI——ref Terminal.cpp wrapper + vendored libvterm 五 target（linux/windows/macos，windows mingw、其餘 zig cc/c++）進 shared JVM jar `/native/<os>-<arch>/`，Canvas 渲染資料來源改 nativeGetCell snapshot；Android 真 termlib、russh/cbssh 不動 | CI run 94（3f7f15f）：build 綠（五 cb_term native 建成、shared jar 五 native + JNI symbol 驗證、DesktopTerminalTest 9 測 DESKTOP-TERMLIB-TEST-OK、russh/cbssh smoke、publishToMavenLocal）、android-emulator 綠、Windows smoke-cross 綠（mingw dll 真載入跑終端機測試，notice `windows cross cb_term dll smoke OK`）；macOS smoke-cross 因 runner capacity 未取得取消（同 run 84/89 前例），macos-aarch64 dylib 載入未驗，待重跑。run 92 紅於 zig macos `-gnu` 無 libc（改 `-none`）、run 93 紅於 onKeyboardInput 參數與 callback 同名遞迴（改名修復，皆已修） |
 
+| 0.0.T | Desktop 開箱真連線（使用者實測連不上後修）：sshEngine 預設 FAKE 改 RUSSH + Host 列表可選引擎；Adapter 注入 SshCallbacks 接 PromptManager/ConsoleScreen 對話框（host key/password/keyboard-interactive）；密碼儲存接線（程序內記憶體不落盤）；連線錯誤顯示橫幅+終端機、reconnect 真重連 | CI run 96 build/android 綠（DESKTOP-CONNECT-TEST-OK/ERROR-OK marker gate）；JitPack ok。smoke-cross 被 0.0.U push 取代取消 |
+| 0.0.U | bridge 競態修復（openConnectionForHostId 改 suspend 同步建 bridge 綁 Transport 後回傳）+ known-hosts 記錄（首次 fingerprint 確認後寫 Room known_hosts，相同 key 免 prompt、變更 WARNING；除錯自動通過開關預設關）+ PromptManager 規格 API（requestPrompt/respondHostKey/respondPassword/respondKeyboardInteractive） | CI run 100 全綠（build markers termlib/connect/knownhosts/hostkey=1、android、Windows+macOS smoke-cross，notice `macOS cross cb_term dylib smoke OK`）；run 101 build/android/Windows 綠、macOS capacity 取消。JitPack ok 實下載 shared-jvm 3,178,841B 五 cb_term native、comm-jvm 13,792,636B 五 russh native。AppDemo 3f12e7f 升 0.0.U + main 顯式 RUSSH，CI run 27 全綠（Xvfb 渲染/鍵盤 echo + sshd 真連線 CONNECT-SMOKE-OK） |
+
 過程紀要：
 
 - 2026-12-19 立項與分階段定案（階段 0 文件、1 UI 拆 shared +
@@ -122,5 +125,6 @@ byte stream），再擴充 SSH 可插拔介面，把 cbssh 也納入 capability
   X11 / agent / SFTP 仍拋不支援。
 - Android emulator（KVM）與 Xvfb Desktop 為 CI 模擬證據，
   不等於實機/真桌面（GPU、真鍵盤、IME 未驗）。
-- host key / password prompt UI 流程未接（callbacks 介面已備，
-  預設引擎仍 FAKE）。
+- publickey 認證 UI 未接 adapter（callbacks 介面已備）；
+  密碼持久化安全儲存未做（現程序內記憶體，關閉即失）；
+  known-hosts 已接 Room 記錄，管理/刪除 UI 未做。

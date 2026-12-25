@@ -2,7 +2,7 @@
 
 最後更新：2026-12-25
 開發歷程（發源發想、里程碑、未驗證項）見 [HISTORY.md](HISTORY.md)。
-狀態：階段 0、1 完成；階段 2 真 termlib（Android，0.0.K）、SSH 可插拔介面 + russh JNI 引擎（0.0.N，JVM jar 三平台 native 五 target）、Cbssh 引擎（0.0.O，sshlib 0.6.15 純 JVM jar，Android/Desktop 共用，22 項 capability）與 Desktop 真終端機（0.0.R 純 Kotlin VT emulator 首版；0.0.S 路線調整改回 libvterm JNI 五 target + Canvas cell 網格渲染，純 Kotlin 版保留在 `kotlin-terminal` branch）完成。iOS 待後續批次。0.0.B–J、0.0.M、0.0.P 燒版勿 depend。
+狀態：階段 0、1 完成；階段 2 真 termlib（Android，0.0.K）、SSH 可插拔介面 + russh JNI 引擎（0.0.N，JVM jar 三平台 native 五 target）、Cbssh 引擎（0.0.O，sshlib 0.6.15 純 JVM jar，Android/Desktop 共用，22 項 capability）與 Desktop 真終端機（0.0.R 純 Kotlin VT emulator 首版；0.0.S 路線調整改回 libvterm JNI 五 target + Canvas cell 網格渲染，純 Kotlin 版保留在 `kotlin-terminal` branch）完成；0.0.T/U Desktop 開箱真連線（預設 russh、prompt UI、known-hosts、bridge suspend 競態修復）。iOS 待後續批次。0.0.B–J、0.0.M、0.0.P 燒版勿 depend。
 
 ## 1. 目標
 
