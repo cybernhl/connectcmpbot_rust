@@ -1,3 +1,5 @@
+@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
+
 package org.connectbot.terminal
 
 import kotlinx.cinterop.ByteVar

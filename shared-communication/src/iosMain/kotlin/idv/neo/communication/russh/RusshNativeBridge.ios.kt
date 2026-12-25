@@ -1,3 +1,5 @@
+@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
+
 package idv.neo.communication.russh
 
 import idv.neo.communication.russh.cinterop.CbRusshCallbacks
