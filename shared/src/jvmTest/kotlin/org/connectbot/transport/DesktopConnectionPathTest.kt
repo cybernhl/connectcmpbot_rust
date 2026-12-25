@@ -103,6 +103,75 @@ class DesktopConnectionPathTest {
     }
 
     @Test
+    fun desktopUiPathConnectsWithPromptPassword() = runBlocking {
+        if (port == null) {
+            println("DESKTOP-CONNECT-SKIP: RUSSH_SMOKE_PORT not set")
+            return@runBlocking
+        }
+        // 不設 saved password：必須走 password prompt 路徑。
+        Transport.savedPasswordProvider = { null }
+        Transport.knownHostsStore = InMemoryKnownHostsStore()
+        val host = Host(
+            id = 1L, nickname = "smoke", protocol = "ssh",
+            username = "demo", hostname = "127.0.0.1", port = port!!,
+        )
+        val manager = TerminalManager(FakeHostRepository(host))
+        // suspend 回傳真 bridge 且已在 bridgesFlow（競態修復驗證：
+        // 舊版永遠回 null，ConsoleViewModel 立刻誤判失敗）。
+        val bridge = assertNotNull(manager.openConnectionForHostId(host.id))
+        assertTrue(manager.bridgesFlow.value.contains(bridge))
+        val hostKeyPrompts = java.util.concurrent.atomic.AtomicInteger(0)
+        val prompts = async { answerPrompts(bridge, "smoke-pass", hostKeyPrompts) }
+
+        withTimeout(30_000) {
+            while (bridge.connectionState.value !is BridgeConnectionState.Connected) {
+                assertTrue(
+                    bridge.connectionError.value == null,
+                    "connect failed: ${bridge.connectionError.value}",
+                )
+                delay(50)
+            }
+        }
+        assertTrue(bridge.isSessionOpen, "session should be open")
+
+        // 鍵盤輸入經 bridge → transport → server echo 回來。
+        bridge.terminalEmulator.sendKeyboardInput("hello\n".encodeToByteArray())
+        withTimeout(15_000) {
+            while (!bridge.recentOutput.value.contains("SMOKE-ECHO:hello")) {
+                delay(50)
+            }
+        }
+        assertTrue(
+            bridge.recentOutput.value.contains("SMOKE-OK"),
+            "banner missing: ${bridge.recentOutput.value}",
+        )
+        prompts.cancel()
+        bridge.closeTransport()
+        assertEquals(1, hostKeyPrompts.get(), "首次連線應跳一次 host key prompt")
+
+        // 第二次連線（新 manager、同 known-hosts 記錄）：相同 key
+        // 直接通過，不再跳 host key prompt；密碼走已儲存密碼。
+        Transport.savedPasswordProvider = { "smoke-pass" }
+        val manager2 = TerminalManager(FakeHostRepository(host))
+        val bridge2 = assertNotNull(manager2.openConnectionForHostId(host.id))
+        val prompts2 = async { answerPrompts(bridge2, "smoke-pass", hostKeyPrompts) }
+        withTimeout(30_000) {
+            while (bridge2.connectionState.value !is BridgeConnectionState.Connected) {
+                assertTrue(
+                    bridge2.connectionError.value == null,
+                    "second connect failed: ${bridge2.connectionError.value}",
+                )
+                delay(50)
+            }
+        }
+        assertEquals(1, hostKeyPrompts.get(), "known-hosts 命中時不應再跳 host key prompt")
+        prompts2.cancel()
+        bridge2.closeTransport()
+        println("DESKTOP-KNOWN-HOSTS-OK")
+        println("DESKTOP-CONNECT-TEST-OK engine=${Transport.sshEngine}")
+    }
+
+    @Test
     fun desktopUiPathWrongPasswordShowsError() = runBlocking {
         if (port == null) {
             println("DESKTOP-CONNECT-SKIP: RUSSH_SMOKE_PORT not set")
