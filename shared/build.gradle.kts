@@ -112,6 +112,11 @@ kotlin {
             }
         }
 
+        commonMain {
+            // Room KSP commonMainMetadata 產物（actual constructor/Impl）
+            kotlin.srcDir("build/generated/ksp/metadata/commonMain/kotlin")
+        }
+
         commonMain.dependencies {
 
             implementation(libs.kotlin.stdlib)
@@ -168,13 +173,11 @@ room {
 }
 
 dependencies {
-    // Room KMP: compiler 須 per-target 掛載，單一 ksp(...) 在 KMP 下不生效。
-    add("kspAndroid", libs.androidx.room.compiler)
-    add("kspJvm", libs.androidx.room.compiler)
-    if (isMacHost) {
-        add("kspIosArm64", libs.androidx.room.compiler)
-        add("kspIosSimulatorArm64", libs.androidx.room.compiler)
-    }
+    // Room KMP 官方掛載：kspCommonMainMetadata 單一產 actual，
+    // 各 target 共用。per-target 掛載會使 publish 的
+    // compileCommonMainKotlinMetadata 找不到 actual 而失敗
+    // （macOS CI run 122 實證）；兩者並用則 Redeclaration。
+    add("kspCommonMainMetadata", libs.androidx.room.compiler)
 }
 
 ksp {
@@ -187,8 +190,7 @@ compose.resources {
     generateResClass = always
 }
 
-// Room KSP 只掛 per-target：commonMainMetadata 產物含 actual Impl，
-// 掛進 commonMain 會與 per-target 產物 Redeclaration（Kotlin 2.4 實測）。
+// Room KSP 只掛 commonMainMetadata（見上方 dependencies 說明）。
 
 // 測試輸出全開：Desktop termlib JVM 測試證據（DESKTOP-TERMLIB-TEST-OK）
 // 與失敗訊息直接進 CI log，CI 以 marker grep 確認測試真的有執行。
