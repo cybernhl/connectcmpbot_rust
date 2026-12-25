@@ -82,6 +82,12 @@ kotlin {
             configureEach {
                 if (name == "iosArm64Main" || name == "iosSimulatorArm64Main") {
                     dependsOn(iosMain)
+                    // cinterop 型別只存在於 target compilation，
+                    // iosMain intermediate metadata 編譯看不到
+                    // （compileIosMainKotlinMetadata 失敗實證）；
+                    // 用 cinterop 的檔案放 iosTargetMain，兩 target
+                    // source set 共用同一目錄。
+                    kotlin.srcDir("src/iosTargetMain/kotlin")
                 }
                 if (name == "iosArm64Test" || name == "iosSimulatorArm64Test") {
                     dependsOn(iosTest)
