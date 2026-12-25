@@ -193,6 +193,9 @@ cb-hiltNavigationCompose = "1.3.0"
 cb-sonarqube = "7.3.0.8198"
 cb-kover = "0.9.8"
 cb-sshlib = "2.2.37"
+# cbssh 引擎：ConnectBot sshlib（純 JVM jar，Android/Desktop 共用）。
+# 注意與上方舊 org.connectbot:sshlib（trilead 時代）是不同座標。
+cbssh-sshlib = "0.6.15"
 cb-termlib = "0.4.0"
 cb-playServicesBasement = "18.10.0"
 cb-playFeatureDelivery = "2.1.0"
@@ -320,6 +323,7 @@ plugin-source-kotlin = { module = "org.jetbrains.kotlin:kotlin-gradle-plugin", v
 
 #region connectbot libraries
 sshlib = { module = "org.connectbot:sshlib", version.ref = "cb-sshlib" }
+cbssh-sshlib = { module = "org.connectbot.sshlib:sshlib", version.ref = "cbssh-sshlib" }
 termlib = { module = "org.connectbot:termlib", version.ref = "cb-termlib" }
 play-services-basement = { module = "com.google.android.gms:play-services-basement", version.ref = "cb-playServicesBasement" }
 play-feature-delivery = { module = "com.google.android.play:feature-delivery-ktx", version.ref = "cb-playFeatureDelivery" }

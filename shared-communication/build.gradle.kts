@@ -9,7 +9,7 @@ plugins {
 // JitPack 發布：版號字母遞增（0.0.A 起步），正式版號由專案主人自己改。
 // JitPack 以 git tag 為版本，座標 com.github.cybernhl.connectcmpbot_rust:shared-communication:<tag>。
 group = "com.github.cybernhl.connectcmpbot_rust"
-version = "0.0.N"
+version = "0.0.O"
 
 kotlin {
     jvmToolchain(17)
@@ -22,6 +22,10 @@ kotlin {
 
         compilerOptions {
             jvmTarget = JvmTarget.JVM_17
+        }
+        // Android emulator instrumented test（CI KVM job，connectedAndroidDeviceTest）。
+        withDeviceTest {
+            instrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         }
     }
 
@@ -39,17 +43,32 @@ kotlin {
             implementation(libs.kotlinx.coroutines.core)
         }
 
-        // JVM 與 Android 共用的 JNI 層（RusshTransport）。iOS 之後走 cinterop，
-        // 不進這個 source set。
+        // JVM 與 Android 共用的 JNI 層（RusshTransport）與 cbssh 層
+        // （CbsshTransport）。iOS 之後走 cinterop，不進這個 source set。
         val jvmAndroidMain by creating {
             dependsOn(commonMain.get())
         }
         jvmMain.get().dependsOn(jvmAndroidMain)
         androidMain.get().dependsOn(jvmAndroidMain)
 
+        // cbssh：org.connectbot.sshlib:sshlib 是純 JVM jar（standard-jvm），
+        // Android 與 Desktop 共用同一座標。掛在 jvmMain/androidMain 兩邊，
+        // 確保發布 metadata 的兩個 variant 都帶 transitive 依賴。
+        jvmMain.dependencies {
+            implementation(libs.cbssh.sshlib)
+        }
+        androidMain.dependencies {
+            implementation(libs.cbssh.sshlib)
+        }
+
         commonTest.dependencies {
             implementation(libs.kotlin.test)
             implementation(libs.kotlinx.coroutines.test)
+        }
+
+        androidDeviceTest.dependencies {
+            implementation(libs.androidx.test.runner)
+            implementation(libs.junit)
         }
     }
 }

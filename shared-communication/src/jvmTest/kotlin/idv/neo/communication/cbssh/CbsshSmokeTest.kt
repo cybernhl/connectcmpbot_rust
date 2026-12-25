@@ -1,0 +1,400 @@
+package idv.neo.communication.cbssh
+
+import idv.neo.communication.AlgorithmOrder
+import idv.neo.communication.AuthKey
+import idv.neo.communication.CryptoPolicyPreset
+import idv.neo.communication.HostKeyInfo
+import idv.neo.communication.IpVersion
+import idv.neo.communication.JumpHost
+import idv.neo.communication.SshAgentProvider
+import idv.neo.communication.SshCallbacks
+import idv.neo.communication.SshCapability
+import idv.neo.communication.SshConnectionConfig
+import idv.neo.communication.SshExit
+import idv.neo.communication.SshProxy
+import idv.neo.communication.TransportState
+import idv.neo.communication.UnsupportedSshFeature
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
+import java.net.ServerSocket
+import java.net.Socket
+import java.security.KeyPairGenerator
+import java.security.Signature
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlin.concurrent.thread
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
+
+/**
+ * cbssh 真連線 smoke（Desktop/JVM）：對 russh_smoke_server（CI 啟動，
+ * 與 russh smoke 共用）連線，驗證 sshlib 在標準 JDK 上 JCA 演算法齊全、
+ * 各 capability 真接通。未設 RUSSH_SMOKE_PORT 時跳過。
+ */
+class CbsshSmokeTest {
+
+    private val port: Int? = System.getenv("RUSSH_SMOKE_PORT")?.toIntOrNull()
+
+    private fun passwordCallbacks() = object : SshCallbacks {
+        override suspend fun verifyHostKey(
+            hostname: String,
+            port: Int,
+            key: HostKeyInfo,
+        ): Boolean {
+            assertTrue(key.fingerprintSha256.startsWith("SHA256:"))
+            return true
+        }
+
+        override suspend fun onPasswordNeeded(hostname: String, username: String): String =
+            "smoke-pass"
+    }
+
+    private suspend fun connectPassword(
+        transport: CbsshTransport,
+        config: SshConnectionConfig = SshConnectionConfig(
+            hostname = "127.0.0.1", port = port!!, username = "demo",
+        ),
+    ) {
+        withTimeout(30_000) { transport.connect(config, passwordCallbacks()) }
+        assertEquals(TransportState.Connected, transport.state.value)
+    }
+
+    @Test
+    fun passwordAuthShellEchoAndConnectionInfo() = runBlocking {
+        if (port == null) { println("CBSSH-SMOKE-SKIP: RUSSH_SMOKE_PORT not set"); return@runBlocking }
+        val transport = CbsshTransport()
+        assertTrue(SshCapability.JUMP_HOST in transport.capabilities)
+        assertTrue(SshCapability.X11_FORWARDING !in transport.capabilities)
+        val received = async {
+            val sb = StringBuilder()
+            transport.incoming.first { data ->
+                sb.append(data.decodeToString())
+                sb.contains("SMOKE-ECHO:hello")
+            }
+            sb.toString()
+        }
+        connectPassword(
+            transport,
+            SshConnectionConfig(
+                hostname = "127.0.0.1", port = port!!, username = "demo",
+            ).copy(
+                ipVersion = IpVersion.V4,
+                compression = true,
+                keepaliveIntervalMs = 5_000,
+                rekeyAfterMs = 3_600_000,
+                cryptoPolicy = CryptoPolicyPreset.DEFAULT,
+                algorithmOrder = AlgorithmOrder(kex = listOf("curve25519-sha256")),
+            ),
+        )
+        val info = transport.connectionInfo.value
+        assertTrue(info != null && info.kexAlgorithm != null, "connectionInfo missing: $info")
+        println("CBSSH-SMOKE-INFO: kex=${info!!.kexAlgorithm} hostKey=${info.hostKeyAlgorithm} cipher=${info.cipherAlgorithm}")
+        transport.resize(100, 40, 0, 0)
+        transport.write("hello\n".encodeToByteArray())
+        val text = withTimeout(15_000) { received.await() }
+        assertTrue(text.contains("SMOKE-OK"), "banner missing: $text")
+        assertTrue(text.contains("SMOKE-ECHO:hello"), "echo missing: $text")
+        println("CBSSH-SMOKE-PASSWORD-OK")
+        transport.close()
+    }
+
+    @Test
+    fun keyboardInteractiveAuth() = runBlocking {
+        if (port == null) { println("CBSSH-SMOKE-SKIP"); return@runBlocking }
+        val transport = CbsshTransport()
+        withTimeout(30_000) {
+            transport.connect(
+                SshConnectionConfig(hostname = "127.0.0.1", port = port!!, username = "demo"),
+                object : SshCallbacks {
+                    override suspend fun verifyHostKey(
+                        hostname: String, port: Int, key: HostKeyInfo,
+                    ): Boolean = true
+
+                    override suspend fun onKeyboardInteractive(
+                        hostname: String,
+                        name: String?,
+                        instruction: String?,
+                        prompts: List<idv.neo.communication.KeyboardInteractivePrompt>,
+                    ): List<String> {
+                        assertTrue(prompts.isNotEmpty() && !prompts[0].echo)
+                        return listOf("smoke-pass")
+                    }
+                    // onPasswordNeeded 不覆寫（null）：必須走 keyboard-interactive 成功。
+                },
+            )
+        }
+        assertEquals(TransportState.Connected, transport.state.value)
+        println("CBSSH-SMOKE-KBD-OK")
+        transport.close()
+    }
+
+    @Test
+    fun publickeyAuthWithExternalSigner() = runBlocking {
+        if (port == null) { println("CBSSH-SMOKE-SKIP"); return@runBlocking }
+        val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        val rawPublic = keyPair.public.encoded.takeLast(32).toByteArray()
+        val blob = sshString("ssh-ed25519") + sshString(rawPublic)
+        val authKey = AuthKey(id = "smoke-key", algorithm = "ssh-ed25519", publicKeyBlob = blob)
+
+        val transport = CbsshTransport()
+        val received = async {
+            val sb = StringBuilder()
+            transport.incoming.first { data ->
+                sb.append(data.decodeToString())
+                sb.contains("SMOKE-OK")
+            }
+            sb.toString()
+        }
+        withTimeout(30_000) {
+            transport.connect(
+                SshConnectionConfig(hostname = "127.0.0.1", port = port!!, username = "demo"),
+                object : SshCallbacks {
+                    override suspend fun verifyHostKey(
+                        hostname: String, port: Int, key: HostKeyInfo,
+                    ): Boolean = true
+
+                    override suspend fun onPublicKeysNeeded(
+                        hostname: String, username: String,
+                    ): List<AuthKey> = listOf(authKey)
+
+                    override suspend fun onSignatureRequest(
+                        key: AuthKey, dataToSign: ByteArray,
+                    ): ByteArray {
+                        val signer = Signature.getInstance("Ed25519")
+                        signer.initSign(keyPair.private)
+                        signer.update(dataToSign)
+                        return sshString("ssh-ed25519") + sshString(signer.sign())
+                    }
+                },
+            )
+        }
+        assertEquals(TransportState.Connected, transport.state.value)
+        assertTrue(withTimeout(15_000) { received.await() }.contains("SMOKE-OK"))
+        println("CBSSH-SMOKE-PUBLICKEY-OK")
+        transport.close()
+    }
+
+    @Test
+    fun jumpHostChain() = runBlocking {
+        if (port == null) { println("CBSSH-SMOKE-SKIP"); return@runBlocking }
+        val transport = CbsshTransport()
+        val received = async {
+            val sb = StringBuilder()
+            transport.incoming.first { data ->
+                sb.append(data.decodeToString())
+                sb.contains("SMOKE-OK")
+            }
+            sb.toString()
+        }
+        connectPassword(
+            transport,
+            // 目標用 localhost 與跳板 127.0.0.1 區分（同 server 兩跳，
+            // endpoint 字串不同才不觸發 cycle 檢查）。
+            SshConnectionConfig(
+                hostname = "localhost", port = port!!, username = "demo",
+            ).copy(jumpHosts = listOf(JumpHost("127.0.0.1", port!!, "demo"))),
+        )
+        assertTrue(withTimeout(15_000) { received.await() }.contains("SMOKE-OK"))
+        println("CBSSH-SMOKE-JUMP-OK")
+        transport.close()
+    }
+
+    @Test
+    fun execEnvSubsystemAndAgentForwarding() = runBlocking {
+        if (port == null) { println("CBSSH-SMOKE-SKIP"); return@runBlocking }
+        val transport = CbsshTransport()
+        connectPassword(transport)
+
+        // agent forwarding：之後開啟的 channel 送 auth-agent-req（server 接受）。
+        transport.requestAgentForwarding(object : SshAgentProvider {
+            override suspend fun identities(): List<AuthKey> = emptyList()
+            override suspend fun sign(key: AuthKey, dataToSign: ByteArray): ByteArray? = null
+        })
+
+        val execChannel = transport.openChannel()
+        execChannel.setEnv("SMOKE_ENV", "1")
+        val execOut = async {
+            val sb = StringBuilder()
+            execChannel.stdout.first { data ->
+                sb.append(data.decodeToString())
+                sb.contains("SMOKE-EXEC:echo hi")
+            }
+            sb.toString()
+        }
+        execChannel.exec("echo hi")
+        assertTrue(withTimeout(15_000) { execOut.await() }.contains("SMOKE-EXEC:echo hi"))
+        val exit = withTimeout(15_000) { execChannel.exitInfo.await() }
+        assertEquals(SshExit.Status(0), exit)
+        execChannel.close()
+
+        val subChannel = transport.openChannel()
+        val subOut = async {
+            val sb = StringBuilder()
+            subChannel.stdout.first { data ->
+                sb.append(data.decodeToString())
+                sb.contains("SMOKE-SUBSYSTEM")
+            }
+            sb.toString()
+        }
+        subChannel.requestSubsystem("smoke-sub")
+        assertTrue(withTimeout(15_000) { subOut.await() }.contains("SMOKE-SUBSYSTEM"))
+        subChannel.close()
+
+        // 不支援明確拋，不假裝成功。
+        val x11 = assertFailsWith<UnsupportedSshFeature> { transport.requestX11() }
+        assertEquals(SshCapability.X11_FORWARDING, x11.feature)
+        val sigChannel = transport.openChannel()
+        val sig = assertFailsWith<UnsupportedSshFeature> { sigChannel.sendSignal("TERM") }
+        assertEquals(SshCapability.CHANNEL_SIGNAL, sig.feature)
+        sigChannel.close()
+
+        println("CBSSH-SMOKE-CHANNELS-OK")
+        transport.close()
+    }
+
+    @Test
+    fun localAndDynamicForwarding() = runBlocking {
+        if (port == null) { println("CBSSH-SMOKE-SKIP"); return@runBlocking }
+        val transport = CbsshTransport()
+        connectPassword(transport)
+
+        // local forward 到 SSH server 本身，應讀到 SSH banner。
+        val local = transport.forwardLocal(bindPort = 0, destHost = "127.0.0.1", destPort = port!!)
+        assertTrue(local.boundPort > 0)
+        val banner = withTimeout(15_000) {
+            Socket("127.0.0.1", local.boundPort).use { socket ->
+                socket.soTimeout = 10_000
+                val buf = ByteArray(64)
+                val n = socket.getInputStream().read(buf)
+                buf.decodeToString(0, n)
+            }
+        }
+        assertTrue(banner.startsWith("SSH-"), "local forward banner: $banner")
+        local.close()
+
+        // SOCKS5 dynamic forward：手握 SOCKS5 CONNECT 到 SSH server。
+        val dynamic = transport.forwardDynamic(bindPort = 0)
+        assertTrue(dynamic.boundPort > 0)
+        val socksBanner = withTimeout(15_000) {
+            Socket("127.0.0.1", dynamic.boundPort).use { socket ->
+                socket.soTimeout = 10_000
+                val out = socket.getOutputStream()
+                val input = socket.getInputStream()
+                out.write(byteArrayOf(0x05, 0x01, 0x00)) // VER, NMETHODS, NO-AUTH
+                out.flush()
+                val method = ByteArray(2)
+                assertEquals(2, input.read(method))
+                assertEquals(0x05, method[0].toInt())
+                assertEquals(0x00, method[1].toInt())
+                // CONNECT 127.0.0.1:port
+                out.write(
+                    byteArrayOf(0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1) +
+                        byteArrayOf((port!! shr 8).toByte(), port!!.toByte())
+                )
+                out.flush()
+                val reply = ByteArray(10)
+                var read = 0
+                while (read < reply.size) {
+                    val n = input.read(reply, read, reply.size - read)
+                    assertTrue(n > 0, "socks reply EOF")
+                    read += n
+                }
+                assertEquals(0x00, reply[1].toInt(), "socks CONNECT reply code")
+                val buf = ByteArray(64)
+                val n = input.read(buf)
+                buf.decodeToString(0, n)
+            }
+        }
+        assertTrue(socksBanner.startsWith("SSH-"), "socks banner: $socksBanner")
+        dynamic.close()
+
+        println("CBSSH-SMOKE-FORWARD-OK")
+        transport.close()
+    }
+
+    @Test
+    fun remoteForwarding() = runBlocking {
+        if (port == null) { println("CBSSH-SMOKE-SKIP"); return@runBlocking }
+        // 本機 echo server 當 remote forward 的最終目的地。
+        val echoServer = ServerSocket(0)
+        val echoThread = thread(isDaemon = true) {
+            runCatching {
+                echoServer.accept().use { socket ->
+                    val buf = ByteArray(64)
+                    val n = socket.getInputStream().read(buf)
+                    socket.getOutputStream().write(buf, 0, n)
+                    socket.getOutputStream().flush()
+                }
+            }
+        }
+        val transport = CbsshTransport()
+        connectPassword(transport)
+        val remote = transport.forwardRemote(
+            bindAddress = "127.0.0.1", bindPort = 0,
+            destHost = "127.0.0.1", destPort = echoServer.localPort,
+        )
+        assertTrue(remote.boundPort > 0, "remote boundPort=${remote.boundPort}")
+        val echoed = withTimeout(15_000) {
+            Socket("127.0.0.1", remote.boundPort).use { socket ->
+                socket.soTimeout = 10_000
+                socket.getOutputStream().write("ping-remote".encodeToByteArray())
+                socket.getOutputStream().flush()
+                val buf = ByteArray(64)
+                val n = socket.getInputStream().read(buf)
+                buf.decodeToString(0, n)
+            }
+        }
+        assertEquals("ping-remote", echoed)
+        remote.close()
+        echoServer.close()
+        echoThread.join(2_000)
+        println("CBSSH-SMOKE-REMOTE-FORWARD-OK")
+        transport.close()
+    }
+
+    @Test
+    fun unsupportedConfigAndHostKeyRejectAreExplicit() = runBlocking {
+        if (port == null) { println("CBSSH-SMOKE-SKIP"); return@runBlocking }
+        val proxyTransport = CbsshTransport()
+        val proxyError = assertFailsWith<UnsupportedSshFeature> {
+            proxyTransport.connect(
+                SshConnectionConfig(
+                    hostname = "127.0.0.1", port = port!!, username = "demo",
+                ).copy(proxy = SshProxy.Socks5("127.0.0.1", 1080)),
+                passwordCallbacks(),
+            )
+        }
+        assertEquals(SshCapability.PROXY_SOCKS, proxyError.feature)
+
+        val rejectTransport = CbsshTransport()
+        assertFailsWith<CbsshException> {
+            withTimeout(30_000) {
+                rejectTransport.connect(
+                    SshConnectionConfig(hostname = "127.0.0.1", port = port!!, username = "demo"),
+                    object : SshCallbacks {
+                        override suspend fun verifyHostKey(
+                            hostname: String, port: Int, key: HostKeyInfo,
+                        ): Boolean = false
+                    },
+                )
+            }
+        }
+        assertEquals(TransportState.Error, rejectTransport.state.value)
+        println("CBSSH-SMOKE-UNSUPPORTED-OK")
+    }
+
+    private fun sshString(bytes: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        DataOutputStream(out).use {
+            it.writeInt(bytes.size)
+            it.write(bytes)
+        }
+        return out.toByteArray()
+    }
+
+    private fun sshString(text: String): ByteArray = sshString(text.encodeToByteArray())
+}

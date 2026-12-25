@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- emulator instrumented test 連 CI host 上的 SSH smoke server -->
+    <uses-permission android:name="android.permission.INTERNET" />
+</manifest>

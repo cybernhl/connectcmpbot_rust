@@ -1,16 +1,24 @@
 //! Minimal russh SSH server for CI smoke tests.
 //! Usage: russh_smoke_server <port>
-//! Accepts user "demo" / password "smoke-pass", PTY + shell, echoes input
+//! Accepts user "demo" / password "smoke-pass" (password and
+//! keyboard-interactive), any publickey, PTY + shell, echoes input
 //! prefixed with "SMOKE-ECHO:" and greets with "SMOKE-OK".
+//! Also: exec (SMOKE-EXEC:<cmd> + exit 0), env, subsystem
+//! "smoke-sub", agent forwarding request, direct-tcpip (jump /
+//! local / dynamic forwarding) and tcpip_forward (remote
+//! forwarding), so cbssh capability smoke tests can run against it.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session};
+use russh::server::{Auth, ChannelOpenHandle, Msg, Response, Server as _, Session};
 use russh::{Channel, ChannelId, Pty};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
-#[derive(Clone)]
-struct SmokeServer;
+#[derive(Clone, Default)]
+struct SmokeServer {
+    forwards: Arc<std::sync::Mutex<HashMap<u32, tokio::task::JoinHandle<()>>>>,
+}
 
 impl russh::server::Server for SmokeServer {
     type Handler = Self;
@@ -33,6 +41,32 @@ impl russh::server::Handler for SmokeServer {
         }
     }
 
+    async fn auth_keyboard_interactive(
+        &mut self,
+        user: &str,
+        _submethods: &str,
+        response: Option<Response<'_>>,
+    ) -> Result<Auth, Self::Error> {
+        if user != "demo" {
+            return Ok(Auth::reject());
+        }
+        match response {
+            None => Ok(Auth::Partial {
+                name: "smoke".into(),
+                instructions: "enter smoke password".into(),
+                prompts: vec![("Password: ".into(), false)].into(),
+            }),
+            Some(mut response) => {
+                let answer = response.next().unwrap_or_default();
+                if answer.as_ref() == b"smoke-pass" {
+                    Ok(Auth::Accept)
+                } else {
+                    Ok(Auth::reject())
+                }
+            }
+        }
+    }
+
     async fn auth_publickey(
         &mut self,
         _user: &str,
@@ -51,6 +85,33 @@ impl russh::server::Handler for SmokeServer {
         Ok(())
     }
 
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host_to_connect: &str,
+        port_to_connect: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        match TcpStream::connect((host_to_connect, port_to_connect as u16)).await {
+            Ok(mut stream) => {
+                reply.accept().await;
+                tokio::spawn(async move {
+                    let mut channel_stream = channel.into_stream();
+                    let _ =
+                        tokio::io::copy_bidirectional(&mut stream, &mut channel_stream).await;
+                });
+            }
+            Err(e) => {
+                eprintln!("direct-tcpip connect {host_to_connect}:{port_to_connect} failed: {e}");
+                reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn pty_request(
         &mut self,
@@ -63,7 +124,7 @@ impl russh::server::Handler for SmokeServer {
         _modes: &[(Pty, u32)],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        session.channel_success(channel);
+        let _ = session.channel_success(channel);
         Ok(())
     }
 
@@ -72,9 +133,126 @@ impl russh::server::Handler for SmokeServer {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        session.channel_success(channel);
+        let _ = session.channel_success(channel);
         session.data(channel, "SMOKE-OK\r\n".as_bytes().to_vec())?;
         Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let _ = session.channel_success(channel);
+        let mut out = b"SMOKE-EXEC:".to_vec();
+        out.extend_from_slice(data);
+        out.extend_from_slice(b"\r\n");
+        session.data(channel, out)?;
+        session.exit_status_request(channel, 0)?;
+        session.eof(channel)?;
+        session.close(channel)?;
+        Ok(())
+    }
+
+    async fn env_request(
+        &mut self,
+        channel: ChannelId,
+        _variable_name: &str,
+        _variable_value: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let _ = session.channel_success(channel);
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if name == "smoke-sub" {
+            let _ = session.channel_success(channel);
+            session.data(channel, "SMOKE-SUBSYSTEM\r\n".as_bytes().to_vec())?;
+        } else {
+            let _ = session.channel_failure(channel);
+        }
+        Ok(())
+    }
+
+    async fn agent_request(
+        &mut self,
+        _channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        let listener = match TcpListener::bind((address, *port as u16)).await {
+            Ok(listener) => listener,
+            Err(e) => {
+                eprintln!("tcpip_forward bind {address}:{port} failed: {e}");
+                return Ok(false);
+            }
+        };
+        let bound_port = listener.local_addr()?.port() as u32;
+        *port = bound_port;
+        let handle = session.handle();
+        let bind_address = address.to_string();
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut stream, peer) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                let handle = handle.clone();
+                let bind_address = bind_address.clone();
+                tokio::spawn(async move {
+                    match handle
+                        .channel_open_forwarded_tcpip(
+                            bind_address,
+                            bound_port,
+                            peer.ip().to_string(),
+                            peer.port() as u32,
+                        )
+                        .await
+                    {
+                        Ok(channel) => {
+                            let mut channel_stream = channel.into_stream();
+                            let _ = tokio::io::copy_bidirectional(
+                                &mut stream,
+                                &mut channel_stream,
+                            )
+                            .await;
+                        }
+                        Err(e) => eprintln!("forwarded-tcpip open failed: {e:?}"),
+                    }
+                });
+            }
+        });
+        self.forwards.lock().unwrap().insert(bound_port, task);
+        Ok(true)
+    }
+
+    async fn cancel_tcpip_forward(
+        &mut self,
+        _address: &str,
+        port: u32,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        if let Some(task) = self.forwards.lock().unwrap().remove(&port) {
+            task.abort();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     async fn data(
@@ -107,7 +285,7 @@ async fn main() {
     };
     let socket = TcpListener::bind(("127.0.0.1", port)).await.expect("bind");
     println!("SMOKE-SERVER-LISTENING {port}");
-    let mut server = SmokeServer;
+    let mut server = SmokeServer::default();
     server
         .run_on_socket(Arc::new(config), &socket)
         .await

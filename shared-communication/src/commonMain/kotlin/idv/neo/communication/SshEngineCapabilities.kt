@@ -16,8 +16,38 @@ object SshEngineCapabilities {
         SshCapability.COMPRESSION,
     )
 
-    /** cbssh 尚未接入（下一批）；接入前集合為空，不假裝支援。 */
-    val CBSSH: Set<SshCapability> = emptySet()
+    /**
+     * cbssh（ConnectBot sshlib 0.6.15，純 JVM jar，Android/Desktop 共用）。
+     * 只標真接通的：X11 / channel signal（sshlib 無 API）、proxy 連線、
+     * 外部 ssh-agent 認證、PIV、GSSAPI、unix socket forwarding 未接；
+     * SFTP sshlib 有但介面尚無形狀，不標。cert host key 需 opt-in
+     * （options["cbssh.hostKeyCertificates"]="true"），agent forwarding
+     * 對 requestAgentForwarding 後開啟的 channel 生效。
+     */
+    val CBSSH: Set<SshCapability> = setOf(
+        SshCapability.JUMP_HOST,
+        SshCapability.IP_VERSION_SELECT,
+        SshCapability.AUTH_PASSWORD,
+        SshCapability.AUTH_PUBLICKEY,
+        SshCapability.AUTH_KEYBOARD_INTERACTIVE,
+        SshCapability.AUTH_CERTIFICATE,
+        SshCapability.AUTH_FIDO2_SK,
+        SshCapability.AGENT_FORWARDING,
+        SshCapability.HOSTKEY_CERTIFICATE,
+        SshCapability.HOSTKEY_UPDATE_LEARNING,
+        SshCapability.CRYPTO_POLICY_PRESET,
+        SshCapability.ALGORITHM_ORDER,
+        SshCapability.CHANNEL_EXEC,
+        SshCapability.CHANNEL_SUBSYSTEM,
+        SshCapability.CHANNEL_ENV,
+        SshCapability.FORWARD_LOCAL,
+        SshCapability.FORWARD_REMOTE,
+        SshCapability.FORWARD_DYNAMIC_SOCKS5,
+        SshCapability.COMPRESSION,
+        SshCapability.KEEPALIVE_CONFIG,
+        SshCapability.REKEY_CONFIG,
+        SshCapability.MULTI_CHANNEL,
+    )
 
     val FAKE: Set<SshCapability> = emptySet()
 

@@ -71,8 +71,8 @@ jobs:
           cargo build --release --manifest-path russh-ffi/Cargo.toml --all-targets 2>&1 | tee /tmp/cargo.log
 
       # assemble（JVM jar + Android AAR，含 russh native）+ jvmTest
-      # （含 russh 真連線 smoke：先起 russh_smoke_server，password +
-      # publickey 外部簽名）。單一 gradle invocation 避免反覆 configure。
+      # （含 russh + cbssh 真連線 smoke：先起 russh_smoke_server，
+      # password/publickey/kbd/jump/forwarding/channel）。單一 gradle invocation 避免反覆 configure。
       # 不用 continue-on-error：紅就是紅。
       - name: Build and test (incl. russh smoke)
         timeout-minutes: 20
@@ -89,7 +89,7 @@ jobs:
           RC=${PIPESTATUS[0]}
           set -e
           echo "::notice::gradle rc=$RC"
-          grep -E "RUSSH-SMOKE-(PASSWORD|PUBLICKEY)-OK|SMOKE-DEBUG|russh-ffi:|FAILED|tests completed" /tmp/build.log | head -20 | while IFS= read -r line; do echo "::notice::$line"; done
+          grep -E "(RUSSH|CBSSH)-SMOKE-[A-Z-]+-OK|CBSSH-SMOKE-INFO|SMOKE-DEBUG|russh-ffi:|FAILED|tests completed" /tmp/build.log | head -20 | while IFS= read -r line; do echo "::notice::$line"; done
           exit $RC
 
       # native 產物形態驗證：AAR jniLibs（arm64/x86_64）+ JVM jar 資源。
@@ -204,7 +204,7 @@ jobs:
           trap "kill $SERVER_PID || true" EXIT
           for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log && break; sleep 1; done
           RUSSH_SMOKE_PORT=2222 ./gradlew :shared-communication:jvmTest -PrusshNativePrebuiltDir=$GITHUB_WORKSPACE/prebuilt -PrusshNativeRequired=${{ matrix.required }} --console=plain --stacktrace 2>&1 | tee /tmp/test.log
-          grep -E "RUSSH-SMOKE-(PASSWORD|PUBLICKEY)-OK" /tmp/test.log
+          grep -E "RUSSH-SMOKE-(PASSWORD|PUBLICKEY)-OK" /tmp/test.log && grep -E "CBSSH-SMOKE-PASSWORD-OK" /tmp/test.log
 
       - name: Run russh smoke with cross native (Windows)
         if: runner.os == 'Windows'
@@ -220,7 +220,8 @@ jobs:
             $env:RUSSH_SMOKE_PORT = "2222"
             .\gradlew.bat :shared-communication:jvmTest "-PrusshNativePrebuiltDir=$env:GITHUB_WORKSPACE/prebuilt" "-PrusshNativeRequired=${{ matrix.required }}" --console=plain --stacktrace 2>&1 | Tee-Object -FilePath test.log
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            if (-not (Select-String -Path test.log -Pattern "RUSSH-SMOKE-PASSWORD-OK" -Quiet)) { Write-Host "::error::windows smoke 未見 PASSWORD-OK"; exit 1 }
+            if (-not (Select-String -Path test.log -Pattern "RUSSH-SMOKE-PASSWORD-OK" -Quiet)) { Write-Host "::error::windows smoke 未見 RUSSH PASSWORD-OK"; exit 1 }
+            if (-not (Select-String -Path test.log -Pattern "CBSSH-SMOKE-PASSWORD-OK" -Quiet)) { Write-Host "::error::windows smoke 未見 CBSSH PASSWORD-OK"; exit 1 }
             Write-Host "::notice::windows cross dll smoke OK"
           } finally {
             Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
@@ -234,6 +235,89 @@ jobs:
           for f in /tmp/test.log test.log smoke-server.log; do
             [ -f "$f" ] || continue
             msg=$(grep -E "FAILED|FAILURE|error|Error|Exception|UnsatisfiedLink" -A 4 "$f" | tail -60 | sed 's/%/%25/g' | paste -sd'|' - | sed 's/|/%0A/g')
+            [ -n "$msg" ] && echo "::error file=$f::$msg"
+          done
+          exit 0
+
+  # Android emulator（KVM）instrumented 驗證：cbssh/russh 引擎在 Android
+  # 載入並真連 CI host 的 SSH smoke server（10.0.2.2:2222），termlib
+  # 基本檢查。emulator 證據不等於實機；失敗不遮，annotation 寫死因。
+  android-emulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Enable KVM
+        shell: bash
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm || { echo "::error::/dev/kvm 不存在，runner 無 KVM，emulator 驗證無法執行"; exit 1; }
+
+      - name: Build and start SSH smoke server
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --release --manifest-path russh-ffi/Cargo.toml --bin russh_smoke_server 2>&1 | tee /tmp/cargo-emu.log
+          nohup ./russh-ffi/target/release/russh_smoke_server 2222 > /tmp/smoke-server.log 2>&1 &
+          for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log && break; sleep 1; done
+          cat /tmp/smoke-server.log
+          grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log
+
+      - name: AVD cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.android/avd/*
+            ~/.android/adb*
+          key: avd-api35-google_apis-x86_64
+
+      - name: Run instrumented tests on emulator (API 35, x86_64)
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: bash .github/scripts/emulator-test.sh
+
+      - name: Upload emulator test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-emulator-reports
+          path: |
+            emulator.log
+            shared-communication/build/reports/androidTests/**
+            shared/build/reports/androidTests/**
+            shared-communication/build/outputs/androidTest-results/**
+            shared/build/outputs/androidTest-results/**
+          if-no-files-found: ignore
+
+      - name: Surface failure summary
+        if: failure()
+        shell: bash
+        run: |
+          for f in emulator.log /tmp/cargo-emu.log /tmp/smoke-server.log; do
+            [ -f "$f" ] || continue
+            msg=$(grep -E "FAILED|FAILURE|error|Error|Exception|Caused by|What went wrong|tests completed" -A 4 "$f" | tail -80 | sed 's/%/%25/g' | paste -sd'|' - | sed 's/|/%0A/g')
             [ -n "$msg" ] && echo "::error file=$f::$msg"
           done
           exit 0

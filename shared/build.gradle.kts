@@ -13,7 +13,7 @@ plugins {
 // JitPack 發布：版號字母遞增（0.0.A 起步），正式版號由專案主人自己改。
 // JitPack 以 git tag 為版本，座標 com.github.cybernhl.connectcmpbot_rust:shared:<tag>。
 group = "com.github.cybernhl.connectcmpbot_rust"
-version = "0.0.N"
+version = "0.0.O"
 
 kotlin {
     jvmToolchain(17)
@@ -39,6 +39,10 @@ kotlin {
        }
        withHostTest {
            isIncludeAndroidResources = true
+       }
+       // Android emulator instrumented test（CI KVM job，termlib 基本檢查）。
+       withDeviceTest {
+           instrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
        }
     }
 
@@ -88,6 +92,11 @@ kotlin {
 
         commonTest.dependencies {
             implementation(libs.kotlin.test)
+        }
+
+        androidDeviceTest.dependencies {
+            implementation(libs.androidx.test.runner)
+            implementation(libs.junit)
         }
 
         androidMain.dependencies {

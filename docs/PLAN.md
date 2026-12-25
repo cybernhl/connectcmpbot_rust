@@ -2,7 +2,7 @@
 
 最後更新：2026-12-25
 開發歷程（發源發想、里程碑、未驗證項）見 [HISTORY.md](HISTORY.md)。
-狀態：階段 0、1 完成；階段 2 真 termlib（Android，0.0.K）與 SSH 可插拔介面 + russh JNI 引擎（0.0.N，JVM jar 三平台 native：windows dll/linux so/macos dylib 五 target，CI Windows/macOS runner 真連線 smoke 通過、JitPack 產物實下載驗證、AppDemo 已 depend；0.0.M 因 JitPack 無 sudo/apt 燒掉勿 depend）完成。Cbssh 引擎、Desktop 真 termlib、iOS 待後續批次。
+狀態：階段 0、1 完成；階段 2 真 termlib（Android，0.0.K）、SSH 可插拔介面 + russh JNI 引擎（0.0.N，JVM jar 三平台 native 五 target）與 Cbssh 引擎（0.0.O，sshlib 0.6.15 純 JVM jar，Android/Desktop 共用，22 項 capability；CI JVM smoke + Android emulator KVM instrumented + AppDemo Xvfb Desktop smoke）完成。Desktop 真 termlib、iOS 待後續批次。0.0.B–J、0.0.M 燒版勿 depend。
 
 ## 1. 目標
 
@@ -61,7 +61,7 @@ resize、斷線、狀態流（Disconnected / Connecting / Connected / Closed / E
 
 SSH 實作可插拔（2026-12-19 使用者補充方向）：`CommunicationTransport`
 byte-stream 介面是換實作的接縫，實作可插拔——FakeTransport（現行）、
-Russh（Rust，已接，0.0.L）、Cbssh（ConnectBot 原本方式，Android 上可選，下一批）——
+Russh（Rust，已接，0.0.L）、Cbssh（ConnectBot sshlib，已接，0.0.O，Android/Desktop 可選）——
 讓 Android 上可換 SSH 實作，library 因此多一個用途（同一 UI/通訊介面、
 底層 SSH 可替換）。注意 byte-stream 之外 SSH 專屬能力需要在介面層預留：
 認證（password / publickey / keyboard-interactive）、host key 驗證、

@@ -80,6 +80,7 @@ byte stream），再擴充 SSH 可插拔介面，把 cbssh 也納入 capability
 | 0.0.L | SSH 可插拔介面（SshTransport / 30 項 capability / UnsupportedSshFeature / SshCallbacks）+ russh JNI 引擎（password、publickey 外部簽名、keyboard-interactive、PTY shell、resize） | CI smoke 真連線通過，JitPack 產物實下載驗證，AppDemo 升版 CI 綠 |
 | 0.0.M | **燒版勿 depend**：JitPack 無 sudo/apt，native 建置失敗 | — |
 | 0.0.N | JVM jar 三平台 native（windows dll、linux x86_64/aarch64 so、macos x86_64/aarch64 dylib 五 target）；CI artifact 上傳與 jar 內容/JNI symbol 驗證；cross 產物在真 Windows/macOS runner 跑 russh smoke | CI 綠、JitPack 產物實下載含五 native、AppDemo 升版 CI 綠 |
+| 0.0.O | CbsshTransport（sshlib 0.6.15 純 JVM jar，Android/Desktop 共用）：jump chain、SOCKS5 dynamic、local/remote forwarding、exec/subsystem/env、多 channel、agent forwarding、crypto preset、演算法順序、IP version、compression/keepalive/rekey、cert/sk- 簽名外包、hostkeys 學習；X11/signal/proxy 明確拋不支援。CI 加 cbssh JVM smoke（擴充 smoke server）、Android emulator（KVM，API 35 x86_64）instrumented 驗證 cbssh/russh/termlib；AppDemo 加 Xvfb Desktop 啟動 smoke + 截圖 artifact | 見 PLAN 狀態行（CI/JitPack/AppDemo 證據） |
 
 過程紀要：
 
@@ -102,7 +103,13 @@ byte stream），再擴充 SSH 可插拔介面，把 cbssh 也納入 capability
   焦點/IME 細節、Desktop 打包發行；macOS x86_64 dylib 與
   linux-aarch64 so 只驗生出 + symbol，未在對應架構載入。
 - iOS target 未開，cinterop + Rust staticlib C ABI 未動。
-- CbsshTransport 未實作（選 CBSSH 明確拋未實作）；forwarding /
-  X11 / agent / SFTP 等長尾 capability 介面已留，russh 實作拋不支援。
+- cbssh 未接：X11、channel signal（sshlib 無 API）、proxy 連線、
+  外部 ssh-agent 認證、PIV、GSSAPI、unix socket forwarding；
+  SFTP sshlib 有但介面尚無形狀。cert host key 需 opt-in，
+  agent forwarding 對開啟後 channel 生效；FIDO2 sk- / cert 認證
+  為簽名外包接線，未以真硬體/真 cert 驗證。russh forwarding /
+  X11 / agent / SFTP 仍拋不支援。
+- Android emulator（KVM）與 Xvfb Desktop 為 CI 模擬證據，
+  不等於實機/真桌面（GPU、真鍵盤、IME 未驗）。
 - host key / password prompt UI 流程未接（callbacks 介面已備，
   預設引擎仍 FAKE）。
