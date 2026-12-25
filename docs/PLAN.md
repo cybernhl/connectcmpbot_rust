@@ -119,7 +119,7 @@ vendored libvterm 同一份原始碼；不用純 Kotlin emulator）。
   AppDemo iosApp 殼（bundle id `org.connectbot.app`）。
   CI 注意：Compose 1.11 ui-uikit 需 Xcode 26 iOS SDK
   （UIViewLayoutRegion/UIUtilities，Xcode 16.4 連結失敗實證）；
-  iOS job 用 macos-15 並選 runner 上最新 Xcode。
+  iOS job 用 macos-26 並選 runner 上最新 Xcode（macos-15 排隊多次被容量取消）。
   參考 fork（2026-12-25 使用者 sync）：termlib 最新 release 0.4.0
   （Android library、無 KMP/iOS，與現用相同）、cbssh 最新
   release 0.6.15（與現用相同、純 JVM）、russh 已到 v0.67.1，
