@@ -3,11 +3,10 @@ package idv.neo.communication.russh
 import java.io.File
 
 /**
- * russh-ffi（Rust cdylib）的 JNI 入口。對應 russh-ffi/src/lib.rs。
- *
- * [connect] 阻塞到 SSH 認證與 shell channel 建立完成，失敗拋
- * RuntimeException（訊息含 russh 錯誤）。資料與回呼在 Rust tokio
- * thread 上同步呼叫 [RusshNativeCallbacks]。
+ * russh-ffi（Rust cdylib）的 JNI 入口（JVM/Android）。對應
+ * russh-ffi/src/lib.rs 的 JNI entry points；iOS 走 C ABI cinterop，
+ * 見 iosMain RusshNativeBridge.ios.kt。callback 形狀在 common
+ * [RusshNativeCallbacks]。
  */
 internal object RusshNative {
 
@@ -78,37 +77,37 @@ internal object RusshNative {
     external fun close(handle: Long)
 }
 
-/** Rust 側同步回呼。實作不得長時間阻塞以外的工作；suspend 橋接由 RusshTransport 處理。 */
-internal interface RusshNativeCallbacks {
-    fun onData(data: ByteArray)
-    fun onStderr(data: ByteArray)
-    fun onExit(status: Int, signal: String?, coreDumped: Boolean, message: String?)
-    fun onClosed(error: String?)
-    fun verifyHostKey(
-        hostname: String,
+/** JNI 版 [RusshNativeBridge]。 */
+internal class JniRusshNativeBridge : RusshNativeBridge {
+    override fun connect(
+        host: String,
         port: Int,
-        algorithm: String,
-        opensshKey: String,
-        fingerprintSha256: String,
-        isCertificate: Boolean,
-    ): Boolean
+        username: String,
+        term: String,
+        columns: Int,
+        rows: Int,
+        widthPx: Int,
+        heightPx: Int,
+        keepaliveMs: Long,
+        compression: Boolean,
+        callbacks: RusshNativeCallbacks,
+    ): Long {
+        RusshNative.ensureLoaded()
+        return RusshNative.connect(
+            host, port, username, term, columns, rows,
+            widthPx, heightPx, keepaliveMs, compression, callbacks,
+        )
+    }
 
-    fun onBanner(message: String)
-    fun onAuthMethods(methods: Array<String>)
-    fun onConnectionInfo(kex: String, hostKey: String, cipher: String, mac: String, compression: String)
-    fun passwordNeeded(hostname: String, username: String): String?
+    override fun write(handle: Long, data: ByteArray) = RusshNative.write(handle, data)
 
-    /** 每筆 "id\talgorithm\tbase64blob\tkind"。 */
-    fun publicKeysNeeded(hostname: String, username: String): Array<String>
+    override fun resize(handle: Long, columns: Int, rows: Int, widthPx: Int, heightPx: Int) =
+        RusshNative.resize(handle, columns, rows, widthPx, heightPx)
 
-    /** 回傳 SSH signature blob；null 表示無法簽名。 */
-    fun signRequest(keyId: String, data: ByteArray): ByteArray?
-
-    fun keyboardInteractive(
-        hostname: String,
-        name: String?,
-        instruction: String?,
-        prompts: Array<String>,
-        echo: BooleanArray,
-    ): Array<String>?
+    override fun close(handle: Long) = RusshNative.close(handle)
 }
+
+internal actual fun createRusshNativeBridge(): RusshNativeBridge = JniRusshNativeBridge()
+
+internal actual fun <T> runBlockingBridge(block: suspend () -> T): T =
+    kotlinx.coroutines.runBlocking { block() }

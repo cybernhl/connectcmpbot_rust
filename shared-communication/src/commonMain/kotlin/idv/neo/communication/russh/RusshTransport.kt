@@ -18,7 +18,9 @@ import idv.neo.communication.SshProxy
 import idv.neo.communication.SshTransport
 import idv.neo.communication.TransportState
 import idv.neo.communication.UnsupportedSshFeature
-import java.util.Base64
+import kotlin.concurrent.Volatile
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -28,11 +30,12 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 
 /**
- * russh 引擎實作（Rust russh 經 JNI，見 russh-ffi crate）。
+ * russh 引擎實作（Rust russh，見 russh-ffi crate）：JVM/Android 經 JNI、
+ * iOS 經 Kotlin/Native cinterop 接 Rust staticlib C ABI，平台差異只在
+ * [RusshNativeBridge] actual，本類別三平台共用。
  *
  * 目前範圍：connect + host key 驗證回呼 + password / publickey（簽名外包）/
  * keyboard-interactive 認證 + PTY shell channel + resize + close，
@@ -45,6 +48,7 @@ import kotlinx.coroutines.withContext
  *   預設全拒絕 host key（安全預設），app 應傳入自己的驗證邏輯，
  *   或改用 [connect] 的 SSH 參數版。
  */
+@OptIn(ExperimentalEncodingApi::class)
 class RusshTransport(
     private val defaultCallbacks: SshCallbacks? = null,
 ) : SshTransport {
@@ -66,6 +70,8 @@ class RusshTransport(
 
     @Volatile
     private var handle: Long = -1L
+
+    private val nativeBridge: RusshNativeBridge by lazy { createRusshNativeBridge() }
 
     override suspend fun connect(config: ConnectionConfig) {
         val callbacks = defaultCallbacks ?: object : SshCallbacks {
@@ -96,11 +102,10 @@ class RusshTransport(
 
         _state.value = TransportState.Connecting
         try {
-            RusshNative.ensureLoaded()
             val base = config.base
             val nativeCallbacks = BridgeCallbacks(callbacks)
             val h = withContext(Dispatchers.IO) {
-                RusshNative.connect(
+                nativeBridge.connect(
                     host = base.hostname,
                     port = base.port,
                     username = base.username,
@@ -125,19 +130,19 @@ class RusshTransport(
     override fun write(data: ByteArray) {
         val h = handle
         if (h < 0 || _state.value != TransportState.Connected) return
-        RusshNative.write(h, data)
+        nativeBridge.write(h, data)
     }
 
     override fun resize(columns: Int, rows: Int, widthPx: Int, heightPx: Int) {
         val h = handle
         if (h < 0) return
-        RusshNative.resize(h, columns, rows, widthPx, heightPx)
+        nativeBridge.resize(h, columns, rows, widthPx, heightPx)
     }
 
     override fun close() {
         val h = handle
         handle = -1L
-        if (h >= 0) RusshNative.close(h)
+        if (h >= 0) nativeBridge.close(h)
         if (_state.value != TransportState.Closed) {
             _state.value = TransportState.Closed
         }
@@ -227,9 +232,9 @@ class RusshTransport(
             opensshKey: String,
             fingerprintSha256: String,
             isCertificate: Boolean,
-        ): Boolean = runBlocking {
+        ): Boolean = runBlockingBridge {
             val blob = opensshKey.split(' ').getOrNull(1)
-                ?.let { runCatching { Base64.getDecoder().decode(it) }.getOrNull() }
+                ?.let { runCatching { Base64.decode(it) }.getOrNull() }
                 ?: ByteArray(0)
             callbacks.verifyHostKey(
                 hostname,
@@ -244,11 +249,11 @@ class RusshTransport(
         }
 
         override fun onBanner(message: String) {
-            runBlocking { callbacks.onBanner(message) }
+            runBlockingBridge { callbacks.onBanner(message) }
         }
 
         override fun onAuthMethods(methods: Array<String>) {
-            runBlocking { callbacks.onAuthMethodsAvailable(methods.toSet()) }
+            runBlockingBridge { callbacks.onAuthMethodsAvailable(methods.toSet()) }
         }
 
         override fun onConnectionInfo(
@@ -271,22 +276,22 @@ class RusshTransport(
         }
 
         override fun passwordNeeded(hostname: String, username: String): String? =
-            runBlocking { callbacks.onPasswordNeeded(hostname, username) }
+            runBlockingBridge { callbacks.onPasswordNeeded(hostname, username) }
 
         override fun publicKeysNeeded(hostname: String, username: String): Array<String> =
-            runBlocking {
+            runBlockingBridge {
                 val keys = callbacks.onPublicKeysNeeded(hostname, username)
                 knownKeys = keys
                 keys.map { key ->
-                    val blob = Base64.getEncoder().encodeToString(key.publicKeyBlob)
+                    val blob = Base64.encode(key.publicKeyBlob)
                     "${key.id}\t${key.algorithm}\t$blob\t${key.kind.name}"
                 }.toTypedArray()
             }
 
         override fun signRequest(keyId: String, data: ByteArray): ByteArray? =
-            runBlocking {
+            runBlockingBridge {
                 // 以 id 對回先前列出的 AuthKey；找不到就無法簽名。
-                val key = knownKeys.firstOrNull { it.id == keyId } ?: return@runBlocking null
+                val key = knownKeys.firstOrNull { it.id == keyId } ?: return@runBlockingBridge null
                 callbacks.onSignatureRequest(key, data)
             }
 
@@ -296,7 +301,7 @@ class RusshTransport(
             instruction: String?,
             prompts: Array<String>,
             echo: BooleanArray,
-        ): Array<String>? = runBlocking {
+        ): Array<String>? = runBlockingBridge {
             callbacks.onKeyboardInteractive(
                 hostname,
                 name,

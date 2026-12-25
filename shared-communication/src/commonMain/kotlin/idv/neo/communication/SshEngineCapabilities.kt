@@ -51,9 +51,15 @@ object SshEngineCapabilities {
 
     val FAKE: Set<SshCapability> = emptySet()
 
-    fun of(engine: SshEngine): Set<SshCapability> = when (engine) {
-        SshEngine.RUSSH -> RUSSH
-        SshEngine.CBSSH -> CBSSH
-        SshEngine.FAKE -> FAKE
-    }
+    /**
+     * 平台感知版本：cbssh 是純 JVM jar，iOS 上完全不可用（空集合，
+     * 呼叫拋 UnsupportedSshFeature engine=CBSSH platform=IOS）；
+     * russh 三平台皆可（JVM/Android JNI、iOS cinterop staticlib）。
+     */
+    fun of(engine: SshEngine, platform: SshPlatform = currentSshPlatform): Set<SshCapability> =
+        when (engine) {
+            SshEngine.RUSSH -> RUSSH
+            SshEngine.CBSSH -> if (platform == SshPlatform.IOS) emptySet() else CBSSH
+            SshEngine.FAKE -> FAKE
+        }
 }

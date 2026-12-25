@@ -9,7 +9,10 @@ plugins {
 // JitPack 發布：版號字母遞增（0.0.A 起步），正式版號由專案主人自己改。
 // JitPack 以 git tag 為版本，座標 com.github.cybernhl.connectcmpbot_rust:shared-communication:<tag>。
 group = "com.github.cybernhl.connectcmpbot_rust"
-version = "0.0.U"
+version = "0.0.V"
+
+val isMacHost: Boolean =
+    System.getProperty("os.name").lowercase().contains("mac")
 
 kotlin {
     jvmToolchain(17)
@@ -29,14 +32,27 @@ kotlin {
         }
     }
 
-    // TODO(階段2): iOS target。russh 在 iOS 預定 Kotlin/Native cinterop 接
-    // Rust staticlib 的 C ABI，屆時再開 iosArm64() / iosSimulatorArm64()。
-    // listOf(iosArm64(), iosSimulatorArm64()).forEach { iosTarget ->
-    //     iosTarget.binaries.framework {
-    //         baseName = "shared-communication"
-    //         isStatic = true
-    //     }
-    // }
+    // iOS target（0.0.V）：russh 經 Kotlin/Native cinterop 接 Rust
+    // staticlib C ABI（cb_russh_*），cbssh 明確不支援（空 capabilities
+    // + UnsupportedSshFeature）。Kotlin/Native iOS target 只能在 macOS
+    // host 建置，Linux/JitPack 上不開 target（publish 產物不含 iOS
+    // variant，見 docs/PLAN.md iOS 發布說明；macOS CI 驗證 iOS klib）。
+    if (isMacHost) {
+        listOf(iosArm64(), iosSimulatorArm64()).forEach { iosTarget ->
+            iosTarget.compilations.getByName("main") {
+                cinterops {
+                    val cbRussh by creating {
+                        defFile(
+                            layout.buildDirectory.file(
+                                "generated/cinterop/cb_russh/${iosTarget.name}.def"
+                            )
+                        )
+                        packageName = "idv.neo.communication.russh.cinterop"
+                    }
+                }
+            }
+        }
+    }
 
     sourceSets {
         commonMain.dependencies {
@@ -294,5 +310,68 @@ tasks.withType<Test>().configureEach {
         events("passed", "failed", "skipped")
         showStandardStreams = true
         exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
+}
+
+// ---------------------------------------------------------------------------
+// iOS russh staticlib + cinterop def 生成（0.0.V，macOS host only）
+//
+// cargo build --no-default-features（關 jni feature）產 librussh_ffi.a，
+// cinterop def 以絕對路徑指向 header 與 staticlib（per-target 生成，
+// 兩 target 的 .a 架構不同不能共用 def）。linkerOpts：ring/getrandom
+// 需要 Security framework。deployment target 與 shared/AppDemo 一致 15.0。
+// ---------------------------------------------------------------------------
+
+if (isMacHost) {
+    val iosRusshTargets = listOf(
+        "iosArm64" to "aarch64-apple-ios",
+        "iosSimulatorArm64" to "aarch64-apple-ios-sim",
+    )
+    for ((targetName, rustTarget) in iosRusshTargets) {
+        val nativeOutDir = layout.buildDirectory.dir("native/ios/$targetName")
+        val defFile = layout.buildDirectory.file("generated/cinterop/cb_russh/$targetName.def")
+        val buildTask = tasks.register<Exec>(
+            "buildRusshStaticlib${targetName.replaceFirstChar { it.uppercase() }}"
+        ) {
+            notCompatibleWithConfigurationCache("cargo iOS staticlib build captures script paths")
+            inputs.dir(russhFfiDir.dir("src"))
+            inputs.dir(russhFfiDir.dir("include"))
+            inputs.file(russhFfiDir.file("Cargo.toml"))
+            outputs.dir(nativeOutDir)
+            outputs.file(defFile)
+            environment(
+                "CARGO_TARGET_DIR",
+                layout.buildDirectory.dir("russh-ios-target").get().asFile.absolutePath,
+            )
+            environment("IPHONEOS_DEPLOYMENT_TARGET", "15.0")
+            val manifest = russhFfiDir.file("Cargo.toml").asFile.absolutePath
+            val includeDir = russhFfiDir.dir("include").asFile.absolutePath
+            val outDir = nativeOutDir.get().asFile
+            val def = defFile.get().asFile
+            val targetDir = layout.buildDirectory.dir("russh-ios-target").get().asFile.absolutePath
+            commandLine(
+                "bash", "-euo", "pipefail", "-c", """
+                rustup target add $rustTarget
+                cargo build --release --target $rustTarget --no-default-features \
+                    --manifest-path "$manifest"
+                mkdir -p "${outDir.absolutePath}" "${def.parentFile.absolutePath}"
+                cp "$targetDir/$rustTarget/release/librussh_ffi.a" "${outDir.absolutePath}/librussh_ffi.a"
+                cat > "${def.absolutePath}" <<DEF
+                headers = cb_russh.h
+                headerFilter = cb_russh.h
+                compilerOpts = -I$includeDir
+                staticLibraries = librussh_ffi.a
+                libraryPaths = ${outDir.absolutePath}
+                linkerOpts = -framework Security -framework CoreFoundation
+                DEF
+                ls -la "${outDir.absolutePath}"
+                cat "${def.absolutePath}"
+                """.trimIndent(),
+            )
+        }
+        tasks.matching {
+            it.name.startsWith("cinteropCbRussh") &&
+                it.name.contains(targetName.replaceFirstChar { c -> c.uppercase() })
+        }.configureEach { dependsOn(buildTask) }
     }
 }

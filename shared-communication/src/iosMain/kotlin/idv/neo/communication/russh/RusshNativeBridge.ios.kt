@@ -1,0 +1,218 @@
+package idv.neo.communication.russh
+
+import idv.neo.communication.russh.cinterop.CbRusshCallbacks
+import idv.neo.communication.russh.cinterop.cb_russh_close
+import idv.neo.communication.russh.cinterop.cb_russh_connect
+import idv.neo.communication.russh.cinterop.cb_russh_resize
+import idv.neo.communication.russh.cinterop.cb_russh_write
+import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.COpaquePointer
+import kotlinx.cinterop.CPointer
+import kotlinx.cinterop.StableRef
+import kotlinx.cinterop.addressOf
+import kotlinx.cinterop.alloc
+import kotlinx.cinterop.allocArray
+import kotlinx.cinterop.asStableRef
+import kotlinx.cinterop.cstr
+import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.ptr
+import kotlinx.cinterop.readBytes
+import kotlinx.cinterop.reinterpret
+import kotlinx.cinterop.staticCFunction
+import kotlinx.cinterop.toKString
+import kotlinx.cinterop.usePinned
+import platform.posix.memcpy
+
+/**
+ * iOS 版 [RusshNativeBridge]：Kotlin/Native cinterop 接 russh-ffi
+ * Rust staticlib 的 C ABI（cb_russh_*，見 russh-ffi/include/cb_russh.h）。
+ * callback 形狀與 JNI 版一致，Rust 同步回呼在 tokio thread 上，
+ * [RusshTransport] 以 runBlocking 橋接 suspend SshCallbacks
+ * （hostkey/password/keyboard-interactive prompt 流程相同）。
+ */
+internal class CinteropRusshNativeBridge : RusshNativeBridge {
+
+    override fun connect(
+        host: String,
+        port: Int,
+        username: String,
+        term: String,
+        columns: Int,
+        rows: Int,
+        widthPx: Int,
+        heightPx: Int,
+        keepaliveMs: Long,
+        compression: Boolean,
+        callbacks: RusshNativeCallbacks,
+    ): Long = memScoped {
+        val holder = CallbackHolder(callbacks)
+        val stableRef = StableRef.create(holder)
+        holder.stableRef = stableRef
+
+        val table = alloc<CbRusshCallbacks>()
+        table.on_data = staticCFunction { user, data, len, isStderr ->
+            val cb = holderOf(user).callbacks
+            val bytes = if (data != null && len > 0) data.reinterpret<ByteVar>().readBytes(len) else ByteArray(0)
+            if (isStderr != 0) cb.onStderr(bytes) else cb.onData(bytes)
+        }
+        table.on_exit = staticCFunction { user, status, signal, coreDumped, message ->
+            holderOf(user).callbacks.onExit(
+                status,
+                signal?.toKString(),
+                coreDumped != 0,
+                message?.toKString(),
+            )
+        }
+        table.on_closed = staticCFunction { user, error ->
+            val h = holderOf(user)
+            try {
+                h.callbacks.onClosed(error?.toKString())
+            } finally {
+                // reader 結束後不會再有 callback，釋放 StableRef。
+                h.dispose()
+            }
+        }
+        table.verify_host_key = staticCFunction { user, hostname, cbPort, algorithm, opensshKey, fingerprint, isCert ->
+            val ok = holderOf(user).callbacks.verifyHostKey(
+                hostname?.toKString() ?: "",
+                cbPort,
+                algorithm?.toKString() ?: "",
+                opensshKey?.toKString() ?: "",
+                fingerprint?.toKString() ?: "",
+                isCert != 0,
+            )
+            if (ok) 1 else 0
+        }
+        table.on_banner = staticCFunction { user, message ->
+            holderOf(user).callbacks.onBanner(message?.toKString() ?: "")
+        }
+        table.on_auth_methods = staticCFunction { user, methodsJoined ->
+            val joined = methodsJoined?.toKString() ?: ""
+            val methods = if (joined.isEmpty()) emptyArray() else joined.split('\n').toTypedArray()
+            holderOf(user).callbacks.onAuthMethods(methods)
+        }
+        table.on_connection_info = staticCFunction { user, kex, hostKey, cipher, mac, compressionAlg ->
+            holderOf(user).callbacks.onConnectionInfo(
+                kex?.toKString() ?: "",
+                hostKey?.toKString() ?: "",
+                cipher?.toKString() ?: "",
+                mac?.toKString() ?: "",
+                compressionAlg?.toKString() ?: "",
+            )
+        }
+        table.password_needed = staticCFunction { user, hostname, cbUsername, outBuf, outCap ->
+            val password = holderOf(user).callbacks.passwordNeeded(
+                hostname?.toKString() ?: "",
+                cbUsername?.toKString() ?: "",
+            ) ?: return@staticCFunction -1
+            writeToBuffer(password.encodeToByteArray(), outBuf, outCap)
+        }
+        table.public_keys_needed = staticCFunction { user, hostname, cbUsername, outBuf, outCap ->
+            val keys = holderOf(user).callbacks.publicKeysNeeded(
+                hostname?.toKString() ?: "",
+                cbUsername?.toKString() ?: "",
+            )
+            if (keys.isEmpty()) return@staticCFunction -1
+            writeToBuffer(keys.joinToString("\n").encodeToByteArray(), outBuf, outCap)
+        }
+        table.sign_request = staticCFunction { user, keyId, data, dataLen, outBuf, outCap ->
+            val toSign = if (data != null && dataLen > 0) data.reinterpret<ByteVar>().readBytes(dataLen) else ByteArray(0)
+            val signature = holderOf(user).callbacks.signRequest(
+                keyId?.toKString() ?: "",
+                toSign,
+            ) ?: return@staticCFunction -1
+            writeToBuffer(signature, outBuf?.reinterpret(), outCap)
+        }
+        table.keyboard_interactive = staticCFunction { user, hostname, name, instruction, promptsJoined, echoFlags, outBuf, outCap ->
+            val promptsText = promptsJoined?.toKString() ?: ""
+            val prompts = if (promptsText.isEmpty()) {
+                emptyArray()
+            } else {
+                promptsText.split('\u001E').toTypedArray()
+            }
+            val echoText = echoFlags?.toKString() ?: ""
+            val echo = BooleanArray(prompts.size) { i -> echoText.getOrNull(i) != '0' }
+            val answers = holderOf(user).callbacks.keyboardInteractive(
+                hostname?.toKString() ?: "",
+                name?.toKString(),
+                instruction?.toKString(),
+                prompts,
+                echo,
+            ) ?: return@staticCFunction -1
+            writeToBuffer(answers.joinToString("\u001E").encodeToByteArray(), outBuf, outCap)
+        }
+
+        val errBuf = allocArray<ByteVar>(ERR_BUF_SIZE)
+        errBuf[0] = 0.toByte()
+        val handle = cb_russh_connect(
+            host.cstr,
+            port,
+            username.cstr,
+            term.cstr,
+            columns,
+            rows,
+            widthPx,
+            heightPx,
+            keepaliveMs,
+            if (compression) 1 else 0,
+            table.ptr,
+            stableRef.asCPointer(),
+            errBuf,
+            ERR_BUF_SIZE,
+        )
+        if (handle < 0) {
+            holder.dispose()
+            val message = errBuf.toKString().ifEmpty { "russh connect failed" }
+            throw IllegalStateException(message)
+        }
+        handle
+    }
+
+    override fun write(handle: Long, data: ByteArray) {
+        if (data.isEmpty()) return
+        data.usePinned { pinned ->
+            cb_russh_write(handle, pinned.addressOf(0).reinterpret(), data.size)
+        }
+    }
+
+    override fun resize(handle: Long, columns: Int, rows: Int, widthPx: Int, heightPx: Int) {
+        cb_russh_resize(handle, columns, rows, widthPx, heightPx)
+    }
+
+    override fun close(handle: Long) {
+        cb_russh_close(handle)
+    }
+
+    private companion object {
+        const val ERR_BUF_SIZE = 1024
+    }
+}
+
+/** StableRef 持有者：on_closed 後釋放；connect 失敗時由 connect 釋放。 */
+private class CallbackHolder(val callbacks: RusshNativeCallbacks) {
+    var stableRef: StableRef<CallbackHolder>? = null
+    fun dispose() {
+        stableRef?.dispose()
+        stableRef = null
+    }
+}
+
+// staticCFunction lambda 不得 capture，故 helper 皆 top-level。
+private fun holderOf(user: COpaquePointer?): CallbackHolder =
+    user!!.asStableRef<CallbackHolder>().get()
+
+/** 寫入 Rust 提供的 out buffer；放不下回 -1（不截斷密碼/簽名）。 */
+private fun writeToBuffer(bytes: ByteArray, outBuf: CPointer<ByteVar>?, outCap: Int): Int {
+    if (outBuf == null || bytes.size > outCap) return -1
+    if (bytes.isNotEmpty()) {
+        bytes.usePinned { pinned ->
+            memcpy(outBuf, pinned.addressOf(0), bytes.size.toULong())
+        }
+    }
+    return bytes.size
+}
+
+internal actual fun createRusshNativeBridge(): RusshNativeBridge = CinteropRusshNativeBridge()
+
+internal actual fun <T> runBlockingBridge(block: suspend () -> T): T =
+    kotlinx.coroutines.runBlocking { block() }
