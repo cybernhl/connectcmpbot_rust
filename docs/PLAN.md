@@ -2,7 +2,7 @@
 
 最後更新：2026-12-25
 開發歷程（發源發想、里程碑、未驗證項）見 [HISTORY.md](HISTORY.md)。
-狀態：階段 0、1 完成；階段 2 真 termlib（Android，0.0.K）、SSH 可插拔介面 + russh JNI 引擎（0.0.N，JVM jar 三平台 native 五 target）、Cbssh 引擎（0.0.O，sshlib 0.6.15 純 JVM jar，Android/Desktop 共用，22 項 capability）與 Desktop 真終端機（0.0.R 純 Kotlin VT emulator 首版；0.0.S 路線調整改回 libvterm JNI 五 target + Canvas cell 網格渲染，純 Kotlin 版保留在 `kotlin-terminal` branch）完成；0.0.T/U Desktop 開箱真連線（預設 russh、prompt UI、known-hosts、bridge suspend 競態修復）。iOS 待後續批次。0.0.B–J、0.0.M、0.0.P 燒版勿 depend。
+狀態：階段 0、1 完成；階段 2 真 termlib（Android，0.0.K）、SSH 可插拔介面 + russh JNI 引擎（0.0.N，JVM jar 三平台 native 五 target）、Cbssh 引擎（0.0.O，sshlib 0.6.15 純 JVM jar，Android/Desktop 共用，22 項 capability）與 Desktop 真終端機（0.0.R 純 Kotlin VT emulator 首版；0.0.S 路線調整改回 libvterm JNI 五 target + Canvas cell 網格渲染，純 Kotlin 版保留在 `kotlin-terminal` branch）完成；0.0.T/U Desktop 開箱真連線（預設 russh、prompt UI、known-hosts、bridge suspend 競態修復）；0.0.V iOS 批（iosArm64/iosSimulatorArm64、russh cinterop staticlib、libvterm staticlib、AppDemo iosApp 殼，證據見 HISTORY）。0.0.B–J、0.0.M、0.0.P 燒版勿 depend。
 
 ## 1. 目標
 
@@ -37,7 +37,7 @@ Desktop 版焦點問題有修、堪用（已連通可打字），但細節未仔
   注意：與手機上原版 ConnectBot 同 ID 會互相覆蓋，debug 後綴就是為此區分。
   （ref 的 rust_ok 版 androidApp 用 `org.connectbot.app`，本次不用。）
 - Desktop：packageName `org.connectbot`、mainClass `org.connectbot.MainKt`（照 ref）。
-- iOS bundle id 暫定 `org.connectbot.app`（ref 用 `org.connectbot.Connectbot_cmp_kmp`，待階段 2 定案）。
+- iOS bundle id `org.connectbot.app`（0.0.V 定案；ref 用 `org.connectbot.Connectbot_cmp_kmp`）。
 
 ## 4. 模組切法
 
@@ -86,8 +86,12 @@ Canvas cell 網格渲染（`Terminal.jvm.kt`，snapshot 逐格拉取）+
 `/native/<os>-<arch>/`：linux/macos 以 zig cc/c++ cross、windows
 以 mingw/llvm-mingw（export 保證，比照 russh-ffi 分工）。
 取捨：selection/hyperlink 點擊、inline image 未接，OSC 52 不回讀
-剪貼簿，dim（SGR 2）libvterm 無對應 attr。iOS 開 target 時需補
-actual。
+剪貼簿，dim（SGR 2）libvterm 無對應 attr。
+iOS actual（0.0.V）：emulator/渲染抽到 `libvtermMain` source set
+（Desktop + iOS 共用，Android 不進），平台差異只在 LibvtermNative
+actual——JVM 經 JNI、iOS 經 cinterop 接 libvterm staticlib C ABI
+（`shared/src/iosMain/cpp/cb_term.*`，邏輯對齊 Terminal.cpp，
+vendored libvterm 同一份原始碼；不用純 Kotlin emulator）。
 
 ## 5. 分階段規劃與驗收標準
 
@@ -107,10 +111,19 @@ actual。
 
 ### 階段 2：Desktop / iOS + russh
 - Desktop：參考 ref 的焦點修法，細測輸入（特殊鍵、中文輸入、焦點切換）。
-- iOS：shared 開 iOS target，Compose UI 接 AppDemo iosApp 殼。
-- russh 整合進 `shared-communication`：JVM/Android 經 JNI（參考 ref 的 russh-ffi 形狀，
-  但對照已同步的 russh fork 重核 API）；iOS 預定 Kotlin/Native cinterop 接
-  Rust staticlib 的 C ABI。
+- iOS（0.0.V 完成）：shared + shared-communication 開
+  iosArm64/iosSimulatorArm64（macOS host 才開，見下發布說明），
+  expect/actual 補齊（SshPlatform.IOS、createSshTransport、
+  createTerminalEmulator/Terminal、getDatabaseBuilder、
+  ConnectBotTheme、IME sentinel 退格/雙擊貼上），Compose UI 接
+  AppDemo iosApp 殼（bundle id `org.connectbot.app`）。
+- russh 整合進 `shared-communication`：JVM/Android 經 JNI；iOS 經
+  Kotlin/Native cinterop 接 Rust staticlib C ABI（`cb_russh_*`，
+  russh-ffi 兩入口共用同一 connect/auth 邏輯與 callback trait，
+  prompt 流程 hostkey/password/keyboard-interactive 一致）。
+  RusshTransport 移 commonMain，平台差異只在 RusshNativeBridge
+  actual。cbssh 為純 JVM jar，iOS 明確不支援：capabilities 空
+  集合、呼叫拋 UnsupportedSshFeature（engine=CBSSH、platform=IOS）。
 - 以真 termlib 換掉階段 1 的 stub（第一批：Android 接
   `org.connectbot:termlib:0.4.0` 真實作，Desktop 暫純文字 fallback，
   KMP 移植為後續批次）。
@@ -124,6 +137,12 @@ actual。
   `com.github.cybernhl.connectcmpbot_rust:shared-communication:<tag>`。
   JitPack 實際建置需打 tag 才觸發，tag 由專案主人決定時機，不擅自打。
 - app 層維持 AppDemo 薄殼，Actions 把 app 編出來。
+- iOS 發布替代路線（0.0.V）：JitPack 為 Linux 建置，Kotlin/Native
+  iOS target 只能在 macOS host 建置，故 JitPack 產物不含 iOS
+  variant（不假裝有）。iOS klib 由本 repo macOS CI job
+  publishToMavenLocal 產出並上傳 artifact 驗證；AppDemo iosApp
+  以 sibling checkout 本 repo（tag 對齊）原始碼建 Shared
+  framework。Android/Desktop 仍走 JitPack 座標。
 - 驗收：兩個 library 各自 tag 後 JitPack 建置成功，AppDemo 改吃發布版仍能編。
 
 ## 5.1 最終形態（2026-12-19 定案）
