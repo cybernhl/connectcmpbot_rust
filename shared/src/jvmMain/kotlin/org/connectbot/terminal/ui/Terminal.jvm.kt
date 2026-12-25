@@ -213,6 +213,10 @@ actual fun Terminal(
     var focused by remember { mutableStateOf(false) }
     var scrollOffset by remember { mutableIntStateOf(0) }
     var imeValue by remember { mutableStateOf(TextFieldValue("")) }
+    // 已送出的 IME 文字前綴：onValueChange 只送增量，不每字清空
+    // TextField（清空重設在 Desktop 有 race，首字會重複送出，
+    // AppDemo Xvfb smoke 實測 echo-hello 變 eecho-hello）。
+    var imeCommitted by remember { mutableStateOf("") }
     var cursorBlinkOn by remember { mutableStateOf(true) }
     val clipboard = LocalClipboardManager.current
     val textMeasurer = rememberTextMeasurer()
@@ -439,10 +443,20 @@ actual fun Terminal(
                     if (newValue.composition != null) {
                         imeValue = newValue
                     } else {
-                        val committed = newValue.text
-                        imeValue = TextFieldValue("")
-                        if (committed.isNotEmpty()) {
-                            sendInput(committed.encodeToByteArray())
+                        val text = newValue.text
+                        val delta = if (text.startsWith(imeCommitted)) {
+                            text.substring(imeCommitted.length)
+                        } else {
+                            text
+                        }
+                        imeCommitted = text
+                        imeValue = newValue
+                        if (delta.isNotEmpty()) {
+                            sendInput(delta.encodeToByteArray())
+                        }
+                        if (text.length > 1024) {
+                            imeCommitted = ""
+                            imeValue = TextFieldValue("")
                         }
                     }
                 },
