@@ -10,7 +10,6 @@ import kotlinx.cinterop.alloc
 import kotlinx.cinterop.get
 import kotlinx.cinterop.asStableRef
 import kotlinx.cinterop.memScoped
-import kotlinx.cinterop.plus
 import kotlinx.cinterop.pointed
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.readBytes
@@ -102,7 +101,7 @@ internal class CinteropLibvtermNative(
                 val result = callbacksOf(user).popScrollbackLine(cols, screenCells)
                 if (result != 0 && cells != null) {
                     for (i in 0 until cols) {
-                        fillCbCell((cells + i)!!.pointed, screenCells[i])
+                        fillCbCell(cells[i], screenCells[i])
                     }
                 }
                 result
