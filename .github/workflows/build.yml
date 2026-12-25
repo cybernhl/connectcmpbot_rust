@@ -81,15 +81,18 @@ jobs:
           set -o pipefail
           ./russh-ffi/target/release/russh_smoke_server 2222 > /tmp/smoke-server.log 2>&1 &
           SERVER_PID=$!
-          trap "kill $SERVER_PID || true" EXIT
+          ./russh-ffi/target/release/russh_smoke_server 2223 > /tmp/smoke-server2.log 2>&1 &
+          SERVER2_PID=$!
+          trap "kill $SERVER_PID $SERVER2_PID || true" EXIT
           for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log && break; sleep 1; done
           cat /tmp/smoke-server.log
           set +e
-          RUSSH_SMOKE_PORT=2222 ./gradlew :shared-communication:assemble :shared:assemble :shared-communication:jvmTest -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain --stacktrace 2>&1 | tee /tmp/build.log
+          RUSSH_SMOKE_PORT=2222 RUSSH_SMOKE_PORT2=2223 ./gradlew :shared-communication:assemble :shared:assemble :shared-communication:jvmTest -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain --stacktrace 2>&1 | tee /tmp/build.log
           RC=${PIPESTATUS[0]}
           set -e
           echo "::notice::gradle rc=$RC"
           grep -E "(RUSSH|CBSSH)-SMOKE-[A-Z-]+-OK|CBSSH-SMOKE-INFO|SMOKE-DEBUG|russh-ffi:|FAILED|tests completed" /tmp/build.log | head -20 | while IFS= read -r line; do echo "::notice::$line"; done
+          if [ $RC -eq 0 ]; then grep -q "CBSSH-SMOKE-JUMP-OK" /tmp/build.log || { echo "::error::cbssh jump smoke 未執行（缺 JUMP-OK）"; exit 1; }; fi
           exit $RC
 
       # native 產物形態驗證：AAR jniLibs（arm64/x86_64）+ JVM jar 資源。
@@ -201,16 +204,19 @@ jobs:
           set -o pipefail
           ./${{ matrix.server }} 2222 > /tmp/smoke-server.log 2>&1 &
           SERVER_PID=$!
-          trap "kill $SERVER_PID || true" EXIT
+          ./${{ matrix.server }} 2223 > /tmp/smoke-server2.log 2>&1 &
+          SERVER2_PID=$!
+          trap "kill $SERVER_PID $SERVER2_PID || true" EXIT
           for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log && break; sleep 1; done
-          RUSSH_SMOKE_PORT=2222 ./gradlew :shared-communication:jvmTest -PrusshNativePrebuiltDir=$GITHUB_WORKSPACE/prebuilt -PrusshNativeRequired=${{ matrix.required }} --console=plain --stacktrace 2>&1 | tee /tmp/test.log
-          grep -E "RUSSH-SMOKE-(PASSWORD|PUBLICKEY)-OK" /tmp/test.log && grep -E "CBSSH-SMOKE-PASSWORD-OK" /tmp/test.log
+          RUSSH_SMOKE_PORT=2222 RUSSH_SMOKE_PORT2=2223 ./gradlew :shared-communication:jvmTest -PrusshNativePrebuiltDir=$GITHUB_WORKSPACE/prebuilt -PrusshNativeRequired=${{ matrix.required }} --console=plain --stacktrace 2>&1 | tee /tmp/test.log
+          grep -E "RUSSH-SMOKE-(PASSWORD|PUBLICKEY)-OK" /tmp/test.log && grep -E "CBSSH-SMOKE-(PASSWORD|JUMP)-OK" /tmp/test.log
 
       - name: Run russh smoke with cross native (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $server = Start-Process -FilePath "${{ matrix.server }}" -ArgumentList "2222" -RedirectStandardOutput smoke-server.log -RedirectStandardError smoke-server.err -PassThru -NoNewWindow
+          $server2 = Start-Process -FilePath "${{ matrix.server }}" -ArgumentList "2223" -RedirectStandardOutput smoke-server2.log -RedirectStandardError smoke-server2.err -PassThru -NoNewWindow
           try {
             for ($i=0; $i -lt 30; $i++) {
               if ((Test-Path smoke-server.log) -and (Select-String -Path smoke-server.log -Pattern "SMOKE-SERVER-LISTENING" -Quiet)) { break }
@@ -218,13 +224,16 @@ jobs:
             }
             Get-Content smoke-server.log -ErrorAction SilentlyContinue
             $env:RUSSH_SMOKE_PORT = "2222"
+            $env:RUSSH_SMOKE_PORT2 = "2223"
             .\gradlew.bat :shared-communication:jvmTest "-PrusshNativePrebuiltDir=$env:GITHUB_WORKSPACE/prebuilt" "-PrusshNativeRequired=${{ matrix.required }}" --console=plain --stacktrace 2>&1 | Tee-Object -FilePath test.log
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             if (-not (Select-String -Path test.log -Pattern "RUSSH-SMOKE-PASSWORD-OK" -Quiet)) { Write-Host "::error::windows smoke 未見 RUSSH PASSWORD-OK"; exit 1 }
             if (-not (Select-String -Path test.log -Pattern "CBSSH-SMOKE-PASSWORD-OK" -Quiet)) { Write-Host "::error::windows smoke 未見 CBSSH PASSWORD-OK"; exit 1 }
+            if (-not (Select-String -Path test.log -Pattern "CBSSH-SMOKE-JUMP-OK" -Quiet)) { Write-Host "::error::windows smoke 未見 CBSSH JUMP-OK"; exit 1 }
             Write-Host "::notice::windows cross dll smoke OK"
           } finally {
             Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+            Stop-Process -Id $server2.Id -Force -ErrorAction SilentlyContinue
           }
 
       - name: Surface failure summary

@@ -181,6 +181,10 @@ class CbsshSmokeTest {
     @Test
     fun jumpHostChain() = runBlocking {
         if (port == null) { println("CBSSH-SMOKE-SKIP"); return@runBlocking }
+        // jump 目標是第二台 smoke server（不同 port，endpoint 才不同；
+        // 127.0.0.2 在 macOS 不是 loopback，不能用）。
+        val targetPort = System.getenv("RUSSH_SMOKE_PORT2")?.toIntOrNull()
+        if (targetPort == null) { println("CBSSH-SMOKE-SKIP-JUMP: RUSSH_SMOKE_PORT2 not set"); return@runBlocking }
         val transport = CbsshTransport()
         val received = async {
             val sb = StringBuilder()
@@ -192,10 +196,8 @@ class CbsshSmokeTest {
         }
         connectPassword(
             transport,
-            // 目標用 127.0.0.2 與跳板 127.0.0.1 區分（同 server 兩跳，
-            // endpoint 不同才不觸發 cycle 檢查；server 綁 0.0.0.0）。
             SshConnectionConfig(
-                hostname = "127.0.0.2", port = port!!, username = "demo",
+                hostname = "127.0.0.1", port = targetPort, username = "demo",
             ).copy(jumpHosts = listOf(JumpHost("127.0.0.1", port!!, "demo"))),
         )
         assertTrue(withTimeout(15_000) { received.await() }.contains("SMOKE-OK"))
