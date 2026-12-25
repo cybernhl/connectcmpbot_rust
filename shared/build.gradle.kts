@@ -175,8 +175,8 @@ val cbTermJvmTargets = listOf(
     listOf("windows-x86_64", "jni_cb_term.dll", "x86_64-windows-gnu", "win32"),
     listOf("linux-x86_64", "libjni_cb_term.so", "x86_64-linux-gnu", "linux"),
     listOf("linux-aarch64", "libjni_cb_term.so", "aarch64-linux-gnu", "linux"),
-    listOf("macos-x86_64", "libjni_cb_term.dylib", "x86_64-macos-gnu", "darwin"),
-    listOf("macos-aarch64", "libjni_cb_term.dylib", "aarch64-macos-gnu", "darwin")
+    listOf("macos-x86_64", "libjni_cb_term.dylib", "x86_64-macos-none", "darwin"),
+    listOf("macos-aarch64", "libjni_cb_term.dylib", "aarch64-macos-none", "darwin")
 )
 val cbTermHostSubDir: String = run {
     val osName = System.getProperty("os.name").lowercase()
