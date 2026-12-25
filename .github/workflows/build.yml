@@ -404,9 +404,15 @@ jobs:
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
 
-      - name: Show Xcode / simulator
+      # Compose 1.11 ui-uikit 需要新版 iOS SDK（UIViewLayoutRegion/
+      # UIUtilities，Xcode 16.4 連結失敗實證）；選 runner 上最新 Xcode。
+      - name: Select latest Xcode
         shell: bash
         run: |
+          ls -d /Applications/Xcode*.app
+          LATEST=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          echo "selecting $LATEST"
+          sudo xcode-select -s "$LATEST/Contents/Developer"
           xcodebuild -version
           xcrun simctl list devices available | head -20
 
