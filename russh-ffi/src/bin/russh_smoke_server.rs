@@ -8,29 +8,40 @@
 //! local / dynamic forwarding) and tcpip_forward (remote
 //! forwarding), so cbssh capability smoke tests can run against it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use russh::server::{Auth, ChannelOpenHandle, Msg, Response, Server as _, Session};
 use russh::{Channel, ChannelId, Pty};
 use tokio::net::{TcpListener, TcpStream};
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct SmokeServer {
     forwards: Arc<std::sync::Mutex<HashMap<u32, tokio::task::JoinHandle<()>>>>,
 }
 
+struct SmokeHandler {
+    forwards: Arc<std::sync::Mutex<HashMap<u32, tokio::task::JoinHandle<()>>>>,
+    // russh server 對每個 channel 同時送 ChannelMsg::Data 與呼叫
+    // handler.data()；echo 只能對 session channel 做，否則會污染
+    // direct-tcpip（jump/forwarding）的串流。
+    session_channels: HashSet<ChannelId>,
+}
+
 impl russh::server::Server for SmokeServer {
-    type Handler = Self;
-    fn new_client(&mut self, _peer: Option<std::net::SocketAddr>) -> Self {
-        self.clone()
+    type Handler = SmokeHandler;
+    fn new_client(&mut self, _peer: Option<std::net::SocketAddr>) -> SmokeHandler {
+        SmokeHandler {
+            forwards: self.forwards.clone(),
+            session_channels: HashSet::new(),
+        }
     }
     fn handle_session_error(&mut self, error: <Self::Handler as russh::server::Handler>::Error) {
         eprintln!("smoke server session error: {error:#?}");
     }
 }
 
-impl russh::server::Handler for SmokeServer {
+impl russh::server::Handler for SmokeHandler {
     type Error = russh::Error;
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
@@ -77,10 +88,11 @@ impl russh::server::Handler for SmokeServer {
 
     async fn channel_open_session(
         &mut self,
-        _channel: Channel<Msg>,
+        channel: Channel<Msg>,
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.session_channels.insert(channel.id());
         reply.accept().await;
         Ok(())
     }
@@ -261,6 +273,9 @@ impl russh::server::Handler for SmokeServer {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if !self.session_channels.contains(&channel) {
+            return Ok(());
+        }
         let mut out = b"SMOKE-ECHO:".to_vec();
         out.extend_from_slice(data);
         session.data(channel, out)?;
