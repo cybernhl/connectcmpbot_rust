@@ -490,10 +490,9 @@ async fn connect_async(
     params: &ConnectParams,
     callbacks: Arc<dyn Callbacks>,
 ) -> Result<(client::Handle<Handler>, russh::Channel<client::Msg>), BoxError> {
-    let mut config = client::Config {
-        inactivity_timeout: None,
-        ..Default::default()
-    };
+    // russh 0.67 起 Config 為 non-exhaustive，不可用 struct expression。
+    let mut config = client::Config::default();
+    config.inactivity_timeout = None;
     if params.keepalive_ms > 0 {
         config.keepalive_interval = Some(Duration::from_millis(params.keepalive_ms as u64));
     }
