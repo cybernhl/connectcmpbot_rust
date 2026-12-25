@@ -11,8 +11,9 @@ import idv.neo.communication.SshEngineCapabilities
  * Focuses on metadata needed by the UI and repositories.
  *
  * SSH 引擎可插拔：[sshEngine] 決定用 russh / cbssh / fake，
- * 預設 FAKE（demo/預覽）；app 啟動時可改為 RUSSH。
- * CBSSH 尚未接入，選了會明確拋錯。UI 以 [sshCapabilities]
+ * 預設 RUSSH（開箱真連線；0.0.T 前預設 FAKE 且無 UI 可改，
+ * 使用者實測 Desktop 無法連線的根因之一）。Host 列表可切換
+ * 引擎，FAKE 只供 demo/預覽。UI 以 [sshCapabilities]
  * 灰掉目前引擎不支援的選項。Telnet/Local 仍是 FakeTransport。
  */
 sealed class Transport {
@@ -45,8 +46,15 @@ sealed class Transport {
     }
 
     companion object {
-        /** 目前選用的 SSH 引擎。預設 FAKE，避免未設定認證回呼就真連線。 */
-        var sshEngine: SshEngine = SshEngine.FAKE
+        /** 目前選用的 SSH 引擎。預設 RUSSH，開箱可真連線。 */
+        var sshEngine: SshEngine = SshEngine.RUSSH
+
+        /**
+         * 已儲存密碼查詢（hostId -> password），由 App 注入
+         * SecurePasswordStorage。null 或查無時連線流程跳
+         * password prompt 問使用者（見 CommunicationTransportAdapter）。
+         */
+        var savedPasswordProvider: ((Long) -> String?)? = null
 
         /** 目前引擎支援的 SSH 功能集合（UI 灰選項用）。 */
         val sshCapabilities: Set<SshCapability>

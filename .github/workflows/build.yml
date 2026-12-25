@@ -91,9 +91,11 @@ jobs:
           RC=${PIPESTATUS[0]}
           set -e
           echo "::notice::gradle rc=$RC"
-          grep -E "(RUSSH|CBSSH)-SMOKE-[A-Z-]+-OK|DESKTOP-TERMLIB-TEST-OK|CBSSH-SMOKE-INFO|SMOKE-DEBUG|russh-ffi:|FAILED|tests completed" /tmp/build.log | head -20 | while IFS= read -r line; do echo "::notice::$line"; done
+          grep -E "(RUSSH|CBSSH)-SMOKE-[A-Z-]+-OK|DESKTOP-(TERMLIB|CONNECT)-[A-Z-]+-OK|CBSSH-SMOKE-INFO|SMOKE-DEBUG|russh-ffi:|FAILED|tests completed" /tmp/build.log | head -20 | while IFS= read -r line; do echo "::notice::$line"; done
           if [ $RC -eq 0 ]; then grep -q "CBSSH-SMOKE-JUMP-OK" /tmp/build.log || { echo "::error::cbssh jump smoke 未執行（缺 JUMP-OK）"; exit 1; }; fi
           if [ $RC -eq 0 ]; then grep -q "DESKTOP-TERMLIB-TEST-OK" /tmp/build.log || { echo "::error::Desktop termlib JVM 測試未執行（缺 DESKTOP-TERMLIB-TEST-OK）"; exit 1; }; fi
+          if [ $RC -eq 0 ]; then grep -q "DESKTOP-CONNECT-TEST-OK" /tmp/build.log || { echo "::error::Desktop UI 連線路徑測試未執行（缺 DESKTOP-CONNECT-TEST-OK）"; exit 1; }; fi
+          if [ $RC -eq 0 ]; then grep -q "DESKTOP-CONNECT-ERROR-OK" /tmp/build.log || { echo "::error::Desktop 連線錯誤顯示測試未執行（缺 DESKTOP-CONNECT-ERROR-OK）"; exit 1; }; fi
           exit $RC
 
       # native 產物形態驗證：AAR jniLibs（arm64/x86_64）+ JVM jar 資源。

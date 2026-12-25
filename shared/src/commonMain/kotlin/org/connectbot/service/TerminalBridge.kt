@@ -57,18 +57,62 @@ class TerminalBridge(
 
     fun startConnection() {
         connecting = true
+        disconnected = false
+        _connectionError.value = null
+        _connectionState.value = BridgeConnectionState.Connecting
         CoroutineScope(Dispatchers.Default).launch {
-            transport?.connect()
+            try {
+                val t = transport
+                    ?: throw IllegalStateException("No transport for protocol ${host.protocol}")
+                t.connect()
+            } catch (e: Exception) {
+                // 連線失敗必須顯示給使用者，不吞例外（0.0.T 前
+                // 例外在 coroutine 裡無人接，畫面只剩空白終端機）。
+                onConnectionError(e)
+            }
         }
     }
 
     fun onConnected() {
         connecting = false
         isSessionOpen = true
+        _connectionState.value = BridgeConnectionState.Connected
+    }
+
+    fun onConnectionError(error: Throwable) {
+        connecting = false
+        isSessionOpen = false
+        disconnected = true
+        val message = error.message?.takeIf { it.isNotBlank() }
+            ?: error::class.simpleName ?: "Connection failed"
+        _connectionError.value = message
+        _connectionState.value = BridgeConnectionState.Disconnected(message)
+        // 錯誤也寫進終端機畫面，使用者不用找 UI 橫幅才看得到。
+        val text = "\r\n[Connection failed: $message]\r\n"
+        val bytes = text.encodeToByteArray()
+        terminalEmulator.writeInput(bytes, 0, bytes.size)
     }
 
     fun onDataReceived(buffer: ByteArray, offset: Int, length: Int) {
         terminalEmulator.writeInput(buffer, offset, length)
+        // 最近輸出（診斷/Xvfb smoke marker 用，上限 8KB 文字）。
+        val chunk = buffer.decodeToString(offset, offset + length)
+        _recentOutput.value = (_recentOutput.value + chunk).takeLast(8192)
+    }
+
+    private val _connectionError = MutableStateFlow<String?>(null)
+    /** 連線錯誤訊息（UI 橫幅顯示）；null 表示無錯誤。 */
+    val connectionError: StateFlow<String?> = _connectionError.asStateFlow()
+
+    private val _connectionState =
+        MutableStateFlow<BridgeConnectionState>(BridgeConnectionState.Disconnected(null))
+    val connectionState: StateFlow<BridgeConnectionState> = _connectionState.asStateFlow()
+
+    private val _recentOutput = MutableStateFlow("")
+    val recentOutput: StateFlow<String> = _recentOutput.asStateFlow()
+
+    fun clearConnectionError() {
+        _connectionError.value = null
     }
 
     private val _bellEvents = MutableSharedFlow<Unit>(replay = 0, extraBufferCapacity = 10)
@@ -110,7 +154,18 @@ class TerminalBridge(
 
     fun dispatchDisconnect(reason: DisconnectReason) {
         disconnected = true
+        connecting = false
         isSessionOpen = false
+        if (_connectionState.value !is BridgeConnectionState.Disconnected) {
+            _connectionState.value = BridgeConnectionState.Disconnected(
+                _connectionError.value ?: reason.name
+            )
+        }
+        promptManager.cancelPrompt()
+    }
+
+    fun closeTransport() {
+        transport?.close()
     }
 
     fun increaseFontSize() {
@@ -130,15 +185,96 @@ class TerminalBridge(
     fun canFowardPorts(): Boolean = false
 }
 
+/** 連線狀態（UI 顯示與 smoke marker 用）。 */
+sealed interface BridgeConnectionState {
+    data object Connecting : BridgeConnectionState
+    data object Connected : BridgeConnectionState
+    data class Disconnected(val error: String?) : BridgeConnectionState
+}
+
+/**
+ * 認證 prompt 請求。SSH callbacks（host key / password /
+ * keyboard-interactive）以 suspend 方式等 UI 回應：
+ * ConsoleScreen 觀察 [PromptManager.promptState] 跳對話框，
+ * 使用者回應後呼叫 [PromptManager.respond]。
+ * 0.0.T 前這裡是 placeholder，callbacks 根本沒接 UI，
+ * host key 一律被拒、密碼一律 null，永遠連不上。
+ */
+sealed interface PromptRequest {
+    data class HostKey(
+        val hostname: String,
+        val port: Int,
+        val algorithm: String,
+        val fingerprintSha256: String,
+    ) : PromptRequest
+
+    data class Password(
+        val hostname: String,
+        val username: String,
+    ) : PromptRequest
+
+    data class KeyboardInteractive(
+        val hostname: String,
+        val name: String?,
+        val instruction: String?,
+        val prompts: List<PromptField>,
+    ) : PromptRequest
+
+    data class PromptField(val text: String, val echo: Boolean)
+}
+
 class PromptManager {
-    private val _promptState = MutableStateFlow<Any?>(null) // Placeholder for PromptRequest
-    val promptState: StateFlow<Any?> = _promptState.asStateFlow()
+    private val _promptState = MutableStateFlow<PromptRequest?>(null)
+    val promptState: StateFlow<PromptRequest?> = _promptState.asStateFlow()
+
+    private var pending: CompletableDeferred<Any?>? = null
+
+    /** 送出 prompt 並等 UI 回應；回傳 null 表示使用者取消/拒絕。 */
+    suspend fun request(prompt: PromptRequest): Any? {
+        val deferred = CompletableDeferred<Any?>()
+        pending = deferred
+        _promptState.value = prompt
+        return try {
+            deferred.await()
+        } finally {
+            if (pending === deferred) {
+                pending = null
+                _promptState.value = null
+            }
+        }
+    }
+
+    suspend fun requestHostKey(
+        hostname: String,
+        port: Int,
+        algorithm: String,
+        fingerprintSha256: String,
+    ): Boolean = request(
+        PromptRequest.HostKey(hostname, port, algorithm, fingerprintSha256)
+    ) as? Boolean ?: false
+
+    suspend fun requestPassword(hostname: String, username: String): String? =
+        request(PromptRequest.Password(hostname, username)) as? String
+
+    suspend fun requestKeyboardInteractive(
+        hostname: String,
+        name: String?,
+        instruction: String?,
+        prompts: List<PromptRequest.PromptField>,
+    ): List<String>? {
+        @Suppress("UNCHECKED_CAST")
+        return request(
+            PromptRequest.KeyboardInteractive(hostname, name, instruction, prompts)
+        ) as? List<String>
+    }
 
     fun cancelPrompt() {
+        pending?.complete(null)
+        pending = null
         _promptState.value = null
     }
 
-    fun respond(response: Any) {
-        _promptState.value = null
+    fun respond(response: Any?) {
+        pending?.complete(response)
     }
 }

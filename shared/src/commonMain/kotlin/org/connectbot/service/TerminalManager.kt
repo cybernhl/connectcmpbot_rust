@@ -54,7 +54,13 @@ class TerminalManager(
     }
 
     fun requestReconnect(bridge: TerminalBridge) {
-        // TODO: Implement
+        // 關舊連線、移除舊 bridge，重新走 openConnection 流程
+        // （新 transport + 新 prompt，錯誤一樣會顯示）。
+        bridge.closeTransport()
+        bridge.dispatchDisconnect(DisconnectReason.USER_REQUESTED)
+        _bridges.value = _bridges.value - bridge
+        notifyBridgeStateChanged()
+        openConnectionForHostId(bridge.host.id)
     }
 
     fun playBeep() {

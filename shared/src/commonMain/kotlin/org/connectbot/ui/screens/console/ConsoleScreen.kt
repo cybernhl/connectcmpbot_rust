@@ -2,6 +2,16 @@ package org.connectbot.ui.screens.console
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -23,6 +33,8 @@ import org.connectbot.console_menu_reconnect
 import org.connectbot.console_menu_disconnect
 import org.jetbrains.compose.resources.stringResource
 import org.connectbot.service.LocalTerminalManager
+import org.connectbot.service.PromptRequest
+import org.connectbot.service.TerminalBridge
 import org.connectbot.terminal.ui.Terminal
 import org.connectbot.ui.screens.LoadingScreen
 
@@ -126,15 +138,45 @@ fun ConsoleScreen(
                     val bridge = uiState.bridges[uiState.currentBridgeIndex]
                     val fontSize by bridge.fontSizeFlow.collectAsState()
                     val delKeyMode by bridge.delKeyModeFlow.collectAsState()
+                    val connectionError by bridge.connectionError.collectAsState()
 
-                    Terminal(
-                        terminalEmulator = bridge.terminalEmulator,
-                        modifier = Modifier.fillMaxSize(),
-                        initialFontSize = fontSize.sp,
-                        modifierManager = bridge.keyHandler,
-                        delKeyMode = delKeyMode,
-                        keyboardEnabled = true
-                    )
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        // 連線錯誤橫幅：錯誤必須看得到，不吞例外。
+                        if (connectionError != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth()
+                                    .background(MaterialTheme.colorScheme.errorContainer)
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Connection failed: $connectionError",
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(onClick = { viewModel.reconnect(bridge) }) {
+                                    Text("Reconnect")
+                                }
+                                TextButton(onClick = { bridge.clearConnectionError() }) {
+                                    Text("Dismiss")
+                                }
+                            }
+                        }
+                        Terminal(
+                            terminalEmulator = bridge.terminalEmulator,
+                            modifier = Modifier.fillMaxSize(),
+                            initialFontSize = fontSize.sp,
+                            modifierManager = bridge.keyHandler,
+                            delKeyMode = delKeyMode,
+                            keyboardEnabled = true
+                        )
+                    }
+                    PromptDialog(bridge)
+                }
+                uiState.error != null -> {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("Error: ${uiState.error}")
+                    }
                 }
                 else -> {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -142,6 +184,117 @@ fun ConsoleScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+
+/**
+ * 認證 prompt 對話框：host key 確認 / password /
+ * keyboard-interactive。回應經 PromptManager 送回 SSH callbacks。
+ */
+@Composable
+private fun PromptDialog(bridge: TerminalBridge) {
+    val prompt by bridge.promptManager.promptState.collectAsState()
+    val current = prompt ?: return
+    when (current) {
+        is PromptRequest.HostKey -> {
+            AlertDialog(
+                onDismissRequest = { bridge.promptManager.respond(false) },
+                title = { Text("Verify host key") },
+                text = {
+                    Text(
+                        "The authenticity of host ${current.hostname}:${current.port} " +
+                            "can't be established.\n\n" +
+                            "${current.algorithm} key fingerprint:\n" +
+                            current.fingerprintSha256 + "\n\nContinue connecting?"
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = { bridge.promptManager.respond(true) }) {
+                        Text("Continue")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { bridge.promptManager.respond(false) }) {
+                        Text("Cancel")
+                    }
+                },
+            )
+        }
+        is PromptRequest.Password -> {
+            var password by remember(current) { mutableStateOf("") }
+            AlertDialog(
+                onDismissRequest = { bridge.promptManager.respond(null) },
+                title = { Text("Password required") },
+                text = {
+                    Column {
+                        Text("${current.username}@${current.hostname}")
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = password,
+                            onValueChange = { password = it },
+                            label = { Text("Password") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { bridge.promptManager.respond(password) }) {
+                        Text("Connect")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { bridge.promptManager.respond(null) }) {
+                        Text("Cancel")
+                    }
+                },
+            )
+        }
+        is PromptRequest.KeyboardInteractive -> {
+            var answers by remember(current) {
+                mutableStateOf(current.prompts.map { "" })
+            }
+            AlertDialog(
+                onDismissRequest = { bridge.promptManager.respond(null) },
+                title = { Text(current.name?.takeIf { it.isNotBlank() } ?: "Authentication") },
+                text = {
+                    Column {
+                        if (!current.instruction.isNullOrBlank()) {
+                            Text(current.instruction)
+                            Spacer(Modifier.height(8.dp))
+                        }
+                        current.prompts.forEachIndexed { index, field ->
+                            OutlinedTextField(
+                                value = answers.getOrElse(index) { "" },
+                                onValueChange = { value ->
+                                    answers = answers.toMutableList().also { it[index] = value }
+                                },
+                                label = { Text(field.text) },
+                                singleLine = true,
+                                visualTransformation = if (field.echo) {
+                                    VisualTransformation.None
+                                } else {
+                                    PasswordVisualTransformation()
+                                },
+                            )
+                            Spacer(Modifier.height(8.dp))
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { bridge.promptManager.respond(answers) }) {
+                        Text("Connect")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { bridge.promptManager.respond(null) }) {
+                        Text("Cancel")
+                    }
+                },
+            )
         }
     }
 }

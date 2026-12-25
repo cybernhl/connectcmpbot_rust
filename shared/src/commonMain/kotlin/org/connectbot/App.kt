@@ -18,7 +18,9 @@ import org.connectbot.ui.screens.hosteditor.HostEditorViewModel
 import org.connectbot.ui.screens.console.ConsoleScreen
 import org.connectbot.ui.screens.console.ConsoleViewModel
 import org.connectbot.ui.theme.ConnectBotTheme
+import org.connectbot.util.InMemorySecurePasswordStorage
 import org.connectbot.util.ThemeMode
+import org.connectbot.transport.Transport
 import org.connectbot.service.TerminalManager
 import org.connectbot.service.LocalTerminalManager
 import kotlinx.coroutines.delay
@@ -45,6 +47,13 @@ fun App() {
     
     val hostListViewModel = remember { HostListViewModel(hostRepository) }
     val terminalManager = remember { TerminalManager(hostRepository) }
+    // 密碼儲存（程序內記憶體，不落盤）：編輯器存入、連線流程讀出。
+    // 0.0.T 前傳 null，輸入的密碼被丟掉且連線永遠拿不到密碼。
+    val passwordStorage = remember { InMemorySecurePasswordStorage() }
+    remember(passwordStorage) {
+        Transport.savedPasswordProvider = { hostId -> passwordStorage.getPassword(hostId) }
+        passwordStorage
+    }
     
     // Simulate initial loading
     LaunchedEffect(Unit) {
@@ -89,7 +98,7 @@ fun App() {
                                 repository = hostRepository,
                                 pubkeyRepository = pubkeyRepository,
                                 profileRepository = profileRepository,
-                                securePasswordStorage = null // TODO: Implement platform-specific storage
+                                securePasswordStorage = passwordStorage
                             )
                         }
                         HostEditorScreen(
