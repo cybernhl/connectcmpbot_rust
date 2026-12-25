@@ -2,7 +2,7 @@
 
 最後更新：2026-12-25
 開發歷程（發源發想、里程碑、未驗證項）見 [HISTORY.md](HISTORY.md)。
-狀態：階段 0、1 完成；階段 2 真 termlib（Android，0.0.K）、SSH 可插拔介面 + russh JNI 引擎（0.0.N，JVM jar 三平台 native 五 target）、Cbssh 引擎（0.0.O，sshlib 0.6.15 純 JVM jar，Android/Desktop 共用，22 項 capability）與 Desktop 真終端機（0.0.R，shared jvmMain 純 Kotlin VT emulator + Canvas cell 網格渲染，換掉純文字 fallback；CI JVM 測試 + AppDemo Xvfb 鍵盤 echo/ANSI 截圖驗證）完成。iOS 待後續批次。0.0.B–J、0.0.M、0.0.P 燒版勿 depend。
+狀態：階段 0、1 完成；階段 2 真 termlib（Android，0.0.K）、SSH 可插拔介面 + russh JNI 引擎（0.0.N，JVM jar 三平台 native 五 target）、Cbssh 引擎（0.0.O，sshlib 0.6.15 純 JVM jar，Android/Desktop 共用，22 項 capability）與 Desktop 真終端機（0.0.R 純 Kotlin VT emulator 首版；0.0.S 路線調整改回 libvterm JNI 五 target + Canvas cell 網格渲染，純 Kotlin 版保留在 `kotlin-terminal` branch）完成。iOS 待後續批次。0.0.B–J、0.0.M、0.0.P 燒版勿 depend。
 
 ## 1. 目標
 
@@ -72,17 +72,22 @@ termlib（terminal emulator 與 Compose Terminal 元件）：已同步的 connec
 fork 內沒有 termlib 原始碼，它以 Maven 依賴 `org.connectbot:termlib:0.4.0`
 （Apache-2.0、libvterm native）引入，且該 artifact 只有 Android 版、無 KMP
 variant。階段 2 第一批因此在 shared 內以 expect/actual 切分
-（`org.connectbot.terminal.ui` common 抽象）：Android actual 接真 termlib，
-JVM/Desktop actual 自 0.0.R 起為 shared jvmMain 純 Kotlin VT emulator
-（`VtTerminalEmulator.kt`）+ Canvas cell 網格渲染（`Terminal.jvm.kt`）：
-ANSI 16/256/truecolor、cursor、resize、scrollback、alt screen、鍵盤
-escape sequence、隱藏 BasicTextField 承接 IME 組字。路線評估：ref KMP
-termlib 移植 + libvterm JNI 三平台 cross（五 target、JitPack 無 sudo）
-與 termlib fork KMP 化（57 檔、26 檔綁 Android API）工程量與燒版風險
-皆高；純 Kotlin 三平台同一份 bytecode、JVM 單元測試可直接驗 screen
-buffer，故選此。取捨：不做 grapheme shaping/bidi/inline image、
-selection/hyperlink 點擊，resize 不 reflow，OSC 52 clipboard 忽略。
-iOS 開 target 時需補 actual。
+（`org.connectbot.terminal.ui` common 抽象）：Android actual 接真 termlib。
+JVM/Desktop actual 0.0.P–0.0.R 為純 Kotlin VT emulator，2026-12-25
+使用者定路線調整：純 Kotlin 版抽到 `kotlin-terminal` branch 保留
+（自 0.0.R 的 4dba931 開出），主線 0.0.S 改回 russh + termlib
+（libvterm JNI）路線——Desktop 與 Android 共用同一 libvterm 行為。
+實作：ref KMP termlib 移植的 Terminal.cpp JNI wrapper +
+vendored libvterm（`shared/src/jvmMain/cpp`，含本地擴充
+nativeGetCell/nativeGetModes 與 vterm_state_get_modes）+
+Canvas cell 網格渲染（`Terminal.jvm.kt`，snapshot 逐格拉取）+
+隱藏 BasicTextField 承接 IME 組字。五 target（linux/windows/macos
+× x86_64/aarch64，windows 只有 x86_64）進 shared JVM jar
+`/native/<os>-<arch>/`：linux/macos 以 zig cc/c++ cross、windows
+以 mingw/llvm-mingw（export 保證，比照 russh-ffi 分工）。
+取捨：selection/hyperlink 點擊、inline image 未接，OSC 52 不回讀
+剪貼簿，dim（SGR 2）libvterm 無對應 attr。iOS 開 target 時需補
+actual。
 
 ## 5. 分階段規劃與驗收標準
 

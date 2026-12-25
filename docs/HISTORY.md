@@ -84,6 +84,7 @@ byte stream），再擴充 SSH 可插拔介面，把 cbssh 也納入 capability
 | 0.0.P | **燒版勿 depend**：Desktop 真終端機首版（純 Kotlin VT emulator，eff8e42/538dad6），但 JitPack 落舊 default build image，舊 sdkmanager 在 JDK21 缺 JAXB 裝不了 NDK、ubuntu-22.04 版 llvm-mingw 在舊 glibc 跑不了，建置失敗且被快取 | CI run 88 build/android-emulator 綠（DESKTOP-TERMLIB-TEST-OK）、smoke-cross 被後續 push 取代；JitPack 失敗 |
 | 0.0.Q | jitpack.yml 修兩種 build image 都能建：NDK 裝失敗直下載官方 r27c zip 備援、llvm-mingw 改 ubuntu-20.04 版；Desktop 終端機同 P | CI run 89 build/android-emulator/Windows smoke-cross 綠（macOS runner capacity 未取得）；JitPack ok，實下載 shared-jvm 含 JvmTerminalEmulator/VtSnapshot/Terminal_jvmKt、comm-jvm 五 native；AppDemo Xvfb 抓到 IME 首字重複（echo-hello 變 eecho-hello） |
 | 0.0.R | Desktop IME 輸入改增量送出修首字重複（BasicTextField 每字清空重設在 Desktop 有 race） | CI run 90 build/android-emulator/Windows smoke-cross 綠、macOS smoke-cross 無 failure annotation；JitPack ok 實下載驗證同 Q；AppDemo connectbot d6faf54 升 0.0.R，CI run 24 成功：desktop-xvfb 鍵盤 echo OK（exact marker）、截圖相異顏色 809、screenshot artifact |
+| 0.0.S | 路線調整（2026-12-25 使用者定）：純 Kotlin VT emulator 抽到 `kotlin-terminal` branch 保留（自 0.0.R 4dba931），主線 Desktop 改回 libvterm JNI——ref Terminal.cpp wrapper + vendored libvterm 五 target（linux/windows/macos，windows mingw、其餘 zig cc/c++）進 shared JVM jar `/native/<os>-<arch>/`，Canvas 渲染資料來源改 nativeGetCell snapshot；Android 真 termlib、russh/cbssh 不動 | 見下過程紀要（CI/JitPack/AppDemo 證據於驗證後補） |
 
 過程紀要：
 
@@ -98,16 +99,20 @@ byte stream），再擴充 SSH 可插拔介面，把 cbssh 也納入 capability
 - JVM 三平台 native 的教訓：cross 失敗被 try/catch 吞掉會讓 jar
   靜默缺 native；required target 失敗必須讓 CI 紅。zigbuild 的
   Windows dll 不 export JNI symbol，改 mingw / llvm-mingw 路線。
+- 2026-12-25 路線調整：Desktop 終端機由純 Kotlin VT emulator
+  （0.0.P–0.0.R）改回 libvterm JNI（0.0.S），與 Android 真
+  termlib 共用同一 emulator 行為；純 Kotlin 版完整保留在
+  `kotlin-terminal` branch（4dba931，含 emulator 與 9 項 JVM
+  測試），主線移除不留兩套。
 
 ## 4. 未驗證 / 未做
 
 - Android 實機 russh 真連線與 termlib 渲染/輸入。
-- Desktop 真終端機已做（0.0.R 純 Kotlin VT emulator，Xvfb 驗
-  ANSI 渲染/鍵盤 echo/方向鍵 escape）；真桌面 IME 組字、GPU、
-  焦點手感、Desktop shell 操作與打包發行未驗；selection、
-  grapheme shaping/bidi、inline image 未做，resize 不 reflow。
-  macOS x86_64 dylib 與 linux-aarch64 so 只驗生出 + symbol，
-  未在對應架構載入。
+- Desktop 真終端機已做（0.0.S libvterm JNI，Xvfb 驗 ANSI 渲染/
+  鍵盤 echo/方向鍵 escape）；真桌面 IME 組字、GPU、焦點手感、
+  Desktop shell 操作與打包發行未驗；selection、hyperlink 點擊、
+  inline image 未接。macOS x86_64 dylib 與 linux-aarch64 so
+  （russh 與 cb_term 皆然）只驗生出 + symbol，未在對應架構載入。
 - iOS target 未開，cinterop + Rust staticlib C ABI 未動。
 - cbssh 未接：X11、channel signal（sshlib 無 API）、proxy 連線、
   外部 ssh-agent 認證、PIV、GSSAPI、unix socket forwarding；

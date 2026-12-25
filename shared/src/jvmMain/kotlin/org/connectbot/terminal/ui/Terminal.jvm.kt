@@ -59,8 +59,10 @@ import kotlinx.coroutines.delay
 /**
  * JVM/Desktop actual：真終端機渲染（0.0.P 換掉純文字 fallback）。
  *
- * - Emulator：[JvmTerminalEmulator] 純 Kotlin VT 解析（見該檔路線評估），
- *   ANSI 顏色/cursor/alt screen/scrollback/resize 皆真實作。
+ * - Emulator：[LibvtermTerminalEmulator] libvterm JNI（0.0.S 主線
+ *   路線，純 Kotlin 版保留在 kotlin-terminal branch），ANSI 顏色/
+ *   cursor/alt screen/scrollback/resize 由 libvterm 處理，snapshot
+ *   逐格拉取渲染。
  * - 渲染：Canvas 依 cell 網格畫背景與文字 run，cursor 區塊 + 閃爍，
  *   未聚焦時 cursor 空心框；滑鼠滾輪捲 scrollback。
  * - 輸入分工（參照 docs/HISTORY.md 1.2 與 ref 焦點修法）：
@@ -79,7 +81,7 @@ actual fun createTerminalEmulator(
     onKeyboardInput: (ByteArray) -> Unit,
     onBell: () -> Unit,
     onProgressChange: (ProgressState, Int) -> Unit,
-): TerminalEmulator = JvmTerminalEmulator(
+): TerminalEmulator = LibvtermTerminalEmulator(
     initialRows = initialRows,
     initialCols = initialCols,
     onKeyboardInput = onKeyboardInput,
@@ -207,7 +209,7 @@ actual fun Terminal(
     delKeyMode: DelKeyMode,
     keyboardEnabled: Boolean,
 ) {
-    val emulator = terminalEmulator as JvmTerminalEmulator
+    val emulator = terminalEmulator as LibvtermTerminalEmulator
     val snapshot by emulator.snapshot.collectAsState()
     val focusRequester = remember { FocusRequester() }
     var focused by remember { mutableStateOf(false) }
@@ -386,7 +388,7 @@ actual fun Terminal(
                     val cursorWidth = cellW * (cursorCell?.width?.coerceAtLeast(1) ?: 1)
                     if (focused && cursorBlinkOn) {
                         drawRect(
-                            color = Color(VtCell.DEFAULT_FG),
+                            color = Color(TermCell.DEFAULT_FG),
                             topLeft = Offset(cx, cy),
                             size = Size(cursorWidth, cellH),
                         )
@@ -407,7 +409,7 @@ actual fun Terminal(
                         }
                     } else if (!focused) {
                         drawRect(
-                            color = Color(VtCell.DEFAULT_FG),
+                            color = Color(TermCell.DEFAULT_FG),
                             topLeft = Offset(cx, cy),
                             size = Size(cursorWidth, cellH),
                             style = Stroke(width = 1f),
@@ -510,7 +512,7 @@ actual fun Terminal(
     }
 }
 
-private fun sameStyle(a: VtCell, b: VtCell): Boolean =
+private fun sameStyle(a: TermCell, b: TermCell): Boolean =
     a.fg == b.fg && a.bg == b.bg && a.bold == b.bold && a.dim == b.dim &&
         a.italic == b.italic && a.underline == b.underline &&
         a.strike == b.strike && a.inverse == b.inverse && a.hidden == b.hidden

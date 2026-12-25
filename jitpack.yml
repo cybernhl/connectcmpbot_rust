@@ -33,8 +33,10 @@ before_install:
       mv /tmp/android-ndk-r27c "$SDK/ndk/27.2.12479018"
     fi
     ls -d "$SDK"/ndk/*
-  # JVM jar 三平台 native：zig + cargo-zigbuild cross macos/linux-aarch64，
-  # mingw-w64 cross windows dll（zigbuild dll 不 export JNI symbol）。
+  # JVM jar 三平台 native（russh-ffi + Desktop libvterm cb_term）：
+  # zig + cargo-zigbuild cross macos/linux-aarch64，mingw-w64 cross
+  # windows dll（zigbuild dll 不 export JNI symbol；cb_term windows
+  # 同走 llvm-mingw，linux/macos 走 zig cc/c++）。
   - |
     curl -sL https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz | tar -xJ -C /tmp
     curl -sL https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.25.1/cargo-zigbuild-x86_64-unknown-linux-gnu.tar.xz | tar -xJ -C /tmp
@@ -45,4 +47,4 @@ before_install:
           # rustc windows-gnu 傳 -lgcc_eh/-lgcc，llvm-mingw 無此檔（runtime 由 clang 提供）：補空 archive
           for lib in libgcc.a libgcc_eh.a; do /tmp/llvm-mingw-20240619-msvcrt-ubuntu-20.04-x86_64/bin/llvm-ar rcs /tmp/llvm-mingw-20240619-msvcrt-ubuntu-20.04-x86_64/x86_64-w64-mingw32/lib/$lib; done
 install:
-  - export PATH="/tmp/llvm-mingw-20240619-msvcrt-ubuntu-20.04-x86_64/bin:/tmp/zig-linux-x86_64-0.13.0:/tmp/cargo-zigbuild-x86_64-unknown-linux-gnu:$HOME/.cargo/bin:$PATH" && ./gradlew :shared-communication:publishToMavenLocal :shared:publishToMavenLocal -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain
+  - export PATH="/tmp/llvm-mingw-20240619-msvcrt-ubuntu-20.04-x86_64/bin:/tmp/zig-linux-x86_64-0.13.0:/tmp/cargo-zigbuild-x86_64-unknown-linux-gnu:$HOME/.cargo/bin:$PATH" && ./gradlew :shared-communication:publishToMavenLocal :shared:publishToMavenLocal -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 -PcbTermNativeCross=zigbuild -PcbTermNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain

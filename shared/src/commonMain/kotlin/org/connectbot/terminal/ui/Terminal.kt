@@ -13,11 +13,12 @@ import androidx.compose.ui.unit.sp
  * Maven 依賴 org.connectbot:termlib:0.4.0 引入，repo 內沒有 termlib 原始碼）。
  * 因此本層以 expect/actual 切分：
  * - Android：actual 接真 termlib（TerminalEmulatorFactory + Compose Terminal）。
- * - JVM/Desktop：actual 為純 Kotlin VT emulator（0.0.P，見 jvmMain
- *   VtTerminalEmulator 路線評估）：ANSI 顏色/cursor/alt screen/
- *   scrollback/resize 真實作，Canvas 渲染，IME 文字與控制鍵分工。
- *   與 Android libvterm 的差異（shaping/selection/inline image 等）
- *   標明於 emulator 檔頭，不假裝全等。
+ * - JVM/Desktop：actual 為 libvterm JNI（0.0.S 主線路線調整，見
+ *   jvmMain LibvtermTerminalEmulator 檔頭；0.0.P–0.0.R 的純 Kotlin
+ *   VT emulator 保留在 `kotlin-terminal` branch）：ANSI 顏色/
+ *   cursor/alt screen/scrollback/resize 由 libvterm 處理（與
+ *   Android 同一 emulator 行為），Canvas 渲染，IME 文字與控制鍵
+ *   分工。selection/inline image 等未接項標明於 emulator 檔頭。
  * - iOS：target 尚未開啟，開 target 時需補 actual（cinterop 路線評估）。
  */
 
@@ -49,7 +50,7 @@ class DefaultModifierManager : ModifierManager {
 
 /**
  * Terminal emulator 抽象。Android 實作委派真 termlib（libvterm）；
- * JVM 實作為純 Kotlin VT 解析器（screen buffer/scrollback 真實作）。
+ * JVM 實作同為 libvterm，經 JNI（五 target native 進 JVM jar）。
  */
 interface TerminalEmulator {
     val rows: Int

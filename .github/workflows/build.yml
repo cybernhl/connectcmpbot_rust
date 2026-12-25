@@ -87,7 +87,7 @@ jobs:
           for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log && break; sleep 1; done
           cat /tmp/smoke-server.log
           set +e
-          RUSSH_SMOKE_PORT=2222 RUSSH_SMOKE_PORT2=2223 ./gradlew :shared-communication:assemble :shared:assemble :shared-communication:jvmTest :shared:jvmTest -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain --stacktrace 2>&1 | tee /tmp/build.log
+          RUSSH_SMOKE_PORT=2222 RUSSH_SMOKE_PORT2=2223 ./gradlew :shared-communication:assemble :shared:assemble :shared-communication:jvmTest :shared:jvmTest -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 -PcbTermNativeCross=zigbuild -PcbTermNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain --stacktrace 2>&1 | tee /tmp/build.log
           RC=${PIPESTATUS[0]}
           set -e
           echo "::notice::gradle rc=$RC"
@@ -116,11 +116,23 @@ jobs:
           done
           SHARED_JAR=$(find shared/build -path "*jvm*" -name "*.jar" | head -1)
           echo "SHARED_JAR=$SHARED_JAR"
-          for cls in org/connectbot/terminal/ui/JvmTerminalEmulator.class org/connectbot/terminal/ui/VtSnapshot.class org/connectbot/terminal/ui/Terminal_jvmKt.class; do
+          for cls in org/connectbot/terminal/ui/LibvtermTerminalEmulator.class org/connectbot/terminal/ui/TermSnapshot.class org/connectbot/terminal/ui/Terminal_jvmKt.class org/connectbot/terminal/TerminalNative.class; do
             unzip -l "$SHARED_JAR" | grep -q "$cls" || { echo "::error::shared JVM jar 缺 $cls"; unzip -l "$SHARED_JAR" | grep terminal || true; exit 1; }
             echo "shared jar contains $cls"
           done
-          echo "::notice::native artifacts verified: AAR jniLibs + JVM jar 三平台五 target + JNI symbols + Desktop termlib classes"
+          # 純 Kotlin VT emulator 已抽到 kotlin-terminal branch，主線 jar 不得再含
+          if unzip -l "$SHARED_JAR" | grep -q "VtTerminalEmulator"; then echo "::error::shared JVM jar 仍含純 Kotlin VtTerminalEmulator"; exit 1; fi
+          # Desktop libvterm JNI 五 target 進 shared JVM jar（0.0.S）
+          for entry in native/windows-x86_64/jni_cb_term.dll native/linux-x86_64/libjni_cb_term.so native/linux-aarch64/libjni_cb_term.so native/macos-x86_64/libjni_cb_term.dylib native/macos-aarch64/libjni_cb_term.dylib; do
+            unzip -l "$SHARED_JAR" | grep -q "$entry" || { echo "::error::shared JVM jar 缺 $entry"; unzip -l "$SHARED_JAR" | grep native/ || true; exit 1; }
+            echo "shared jar contains $entry"
+          done
+          for f in shared/build/generated/cbTermNative/jvmResources/native/*/jni_cb_term.dll shared/build/generated/cbTermNative/jvmResources/native/*/*.dylib shared/build/generated/cbTermNative/jvmResources/native/*/*.so; do
+            grep -aq "Java_org_connectbot_terminal_TerminalNative_nativeInit" "$f" || { echo "::error::$f 缺 JNI nativeInit symbol"; exit 1; }
+            grep -aq "Java_org_connectbot_terminal_TerminalNative_nativeGetCell" "$f" || { echo "::error::$f 缺 JNI nativeGetCell symbol"; exit 1; }
+            echo "cb_term JNI symbols ok: $f"
+          done
+          echo "::notice::native artifacts verified: AAR jniLibs + russh JVM jar 五 target + cb_term shared jar 五 target + JNI symbols + Desktop libvterm classes"
 
       # 上傳產物供檢查（先前只有 JitPack publish、CI 無 artifact 無法驗證）。
       - name: Upload native + jar artifacts
@@ -128,6 +140,13 @@ jobs:
         with:
           name: russh-native-jvm
           path: shared-communication/build/generated/russhNative/jvmResources/native/**
+          if-no-files-found: error
+
+      - name: Upload cb_term native artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cb-term-native-jvm
+          path: shared/build/generated/cbTermNative/jvmResources/native/**
           if-no-files-found: error
 
       - name: Upload JVM jar artifact
@@ -142,7 +161,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          ./gradlew :shared-communication:publishToMavenLocal :shared:publishToMavenLocal -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain --stacktrace 2>&1 | tee /tmp/publish.log
+          ./gradlew :shared-communication:publishToMavenLocal :shared:publishToMavenLocal -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 -PcbTermNativeCross=zigbuild -PcbTermNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain --stacktrace 2>&1 | tee /tmp/publish.log
 
       # 失敗時把錯誤摘要打成 annotation，未登入也查得到原因（log 本身要登入）。
       - name: Surface failure summary
@@ -153,7 +172,7 @@ jobs:
             [ -f "$f" ] || continue
             # 單一 annotation（%0A 換行）避免每步 annotation 上限吃掉後段；
             # 取尾段，真正的 FAILURE 細節在 log 後面。
-            msg=$({ grep -E "^e: |Execution failed|Caused by|error(\[|:)|FAILED|FAILURE:|not found|No such|What went wrong|Process .* finished|requires|issues were found|cargo output tail|linker|undefined|dlltool|collect2|ld\.lld|clang.*error" -A 6 "$f" || true; } | tail -100 | sed 's/%/%25/g' | paste -sd'|' - | sed 's/|/%0A/g')
+            msg=$({ grep -E "^e: |Execution failed|Caused by|error(\[|:)|FAILED|FAILURE:|not found|No such|What went wrong|Process .* finished|requires|issues were found|cargo output tail|cb_term native|linker|undefined|dlltool|collect2|ld\.lld|clang.*error" -A 6 "$f" || true; } | tail -100 | sed 's/%/%25/g' | paste -sd'|' - | sed 's/|/%0A/g')
             [ -n "$msg" ] && echo "::error file=$f::$msg"
           done
           exit 0
@@ -195,9 +214,15 @@ jobs:
           name: russh-native-jvm
           path: prebuilt
 
+      - name: Download cb_term cross native artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cb-term-native-jvm
+          path: prebuilt-cbterm
+
       - name: List prebuilt native
         shell: bash
-        run: find prebuilt -type f | sort
+        run: find prebuilt prebuilt-cbterm -type f | sort
 
       # smoke server 在 host 上建（server 本身不是驗證對象，client dll/dylib 才是）。
       - name: Build smoke server (host)
@@ -217,6 +242,10 @@ jobs:
           for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log && break; sleep 1; done
           RUSSH_SMOKE_PORT=2222 RUSSH_SMOKE_PORT2=2223 ./gradlew :shared-communication:jvmTest -PrusshNativePrebuiltDir=$GITHUB_WORKSPACE/prebuilt -PrusshNativeRequired=${{ matrix.required }} --console=plain --stacktrace 2>&1 | tee /tmp/test.log
           grep -E "RUSSH-SMOKE-(PASSWORD|PUBLICKEY)-OK" /tmp/test.log && grep -E "CBSSH-SMOKE-(PASSWORD|JUMP)-OK" /tmp/test.log
+          # Desktop libvterm JNI：cross 產出的 dylib 在真 macOS runner 載入跑終端機測試
+          ./gradlew :shared:jvmTest -PcbTermNativePrebuiltDir=$GITHUB_WORKSPACE/prebuilt-cbterm -PcbTermNativeRequired=${{ matrix.required }} --console=plain --stacktrace 2>&1 | tee /tmp/test-cbterm.log
+          grep -q "DESKTOP-TERMLIB-TEST-OK" /tmp/test-cbterm.log || { echo "::error::macOS cb_term dylib 載入測試未執行（缺 DESKTOP-TERMLIB-TEST-OK）"; exit 1; }
+          echo "::notice::macOS cross cb_term dylib smoke OK"
 
       - name: Run russh smoke with cross native (Windows)
         if: runner.os == 'Windows'
@@ -238,6 +267,11 @@ jobs:
             if (-not (Select-String -Path test.log -Pattern "CBSSH-SMOKE-PASSWORD-OK" -Quiet)) { Write-Host "::error::windows smoke 未見 CBSSH PASSWORD-OK"; exit 1 }
             if (-not (Select-String -Path test.log -Pattern "CBSSH-SMOKE-JUMP-OK" -Quiet)) { Write-Host "::error::windows smoke 未見 CBSSH JUMP-OK"; exit 1 }
             Write-Host "::notice::windows cross dll smoke OK"
+            # Desktop libvterm JNI：mingw cross 產出的 dll 在真 Windows runner 載入跑終端機測試
+            .\gradlew.bat :shared:jvmTest "-PcbTermNativePrebuiltDir=$env:GITHUB_WORKSPACE/prebuilt-cbterm" "-PcbTermNativeRequired=${{ matrix.required }}" --console=plain --stacktrace 2>&1 | Tee-Object -FilePath test-cbterm.log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Select-String -Path test-cbterm.log -Pattern "DESKTOP-TERMLIB-TEST-OK" -Quiet)) { Write-Host "::error::windows cb_term dll 載入測試未執行（缺 DESKTOP-TERMLIB-TEST-OK）"; exit 1 }
+            Write-Host "::notice::windows cross cb_term dll smoke OK"
           } finally {
             Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
             Stop-Process -Id $server2.Id -Force -ErrorAction SilentlyContinue
@@ -248,7 +282,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          for f in /tmp/test.log test.log smoke-server.log; do
+          for f in /tmp/test.log /tmp/test-cbterm.log test.log test-cbterm.log smoke-server.log; do
             [ -f "$f" ] || continue
             msg=$(grep -E "FAILED|FAILURE|error|Error|Exception|UnsatisfiedLink" -A 4 "$f" | tail -60 | sed 's/%/%25/g' | paste -sd'|' - | sed 's/|/%0A/g')
             [ -n "$msg" ] && echo "::error file=$f::$msg"

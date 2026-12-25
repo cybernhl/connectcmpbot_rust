@@ -8,10 +8,13 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * Desktop 真終端機（0.0.P）JVM 測試：emulator 吃 ANSI 後的
- * screen buffer / cursor / resize / scrollback 與鍵盤 escape sequence。
+ * Desktop 真終端機 JVM 測試（0.0.S libvterm JNI 路線）：emulator
+ * 吃 ANSI 後的 screen buffer / cursor / resize / scrollback 與
+ * 鍵盤 escape sequence。native 由 CI 以 zig/mingw cross 建置並
+ * 進 jar 資源，測試在 host 平台真載入 .so/.dll/.dylib。
  * CI build job 跑 :shared:jvmTest 並 grep DESKTOP-TERMLIB-TEST-OK，
  * 確認測試真的有執行（不是被跳過的綠）。
+ * 純 Kotlin 版測試保留在 kotlin-terminal branch。
  */
 class DesktopTerminalTest {
 
@@ -20,14 +23,14 @@ class DesktopTerminalTest {
         cols: Int = 10,
         sent: MutableList<ByteArray> = mutableListOf(),
         bells: MutableList<Unit> = mutableListOf(),
-    ): JvmTerminalEmulator = JvmTerminalEmulator(
+    ): LibvtermTerminalEmulator = LibvtermTerminalEmulator(
         initialRows = rows,
         initialCols = cols,
         onKeyboardInput = { sent += it },
         onBell = { bells += Unit },
     )
 
-    private fun JvmTerminalEmulator.feed(s: String) {
+    private fun LibvtermTerminalEmulator.feed(s: String) {
         val bytes = s.encodeToByteArray()
         writeInput(bytes, 0, bytes.size)
     }
@@ -46,16 +49,18 @@ class DesktopTerminalTest {
     @Test
     fun ansiColors256AndTruecolor() {
         val e = emulator()
-        e.feed("\u001B[31mR\u001B[1;32mG\u001B[38;5;196mX\u001B[48;2;10;20;30mY\u001B[0mZ")
+        e.feed("\u001B[31mR\u001B[1;32mG\u001B[38;5;196mX\u001B[48;2;10;20;30mY\u001B[0mZ\u001B[8mH\u001B[28mI")
         val row = e.snapshot.value.rows[0]
-        assertEquals(JvmTerminalEmulator.PALETTE[1], row[0].fg)
+        assertEquals(LibvtermTerminalEmulator.PALETTE[1], row[0].fg)
         assertFalse(row[0].bold)
-        assertEquals(JvmTerminalEmulator.PALETTE[10], row[1].fg) // bold 亮綠
+        assertEquals(LibvtermTerminalEmulator.PALETTE[10], row[1].fg) // bold-highbright 亮綠
         assertTrue(row[1].bold)
-        assertEquals(JvmTerminalEmulator.palette256(196), row[2].fg)
-        assertEquals(JvmTerminalEmulator.argb(10, 20, 30), row[3].bg)
-        assertEquals(VtCell.DEFAULT_FG, row[4].fg)
-        assertEquals(VtCell.DEFAULT_BG, row[4].bg)
+        assertEquals(LibvtermTerminalEmulator.argb(255, 0, 0), row[2].fg) // 256 色 196
+        assertEquals(LibvtermTerminalEmulator.argb(10, 20, 30), row[3].bg)
+        assertEquals(TermCell.DEFAULT_FG, row[4].fg)
+        assertEquals(TermCell.DEFAULT_BG, row[4].bg)
+        assertTrue(row[5].hidden) // SGR 8 conceal
+        assertFalse(row[6].hidden)
     }
 
     @Test
@@ -81,7 +86,9 @@ class DesktopTerminalTest {
         assertEquals("two", snap.rows[0].joinToString("") { it.text }.trimEnd())
         assertEquals("three", snap.rows[1].joinToString("") { it.text }.trimEnd())
 
-        e.feed("\u001B[?1049hALT")
+        // libvterm 進 alt screen 不自動歸零 cursor（與 Android
+        // termlib 同行為），明示 home 後寫 ALT。
+        e.feed("\u001B[?1049h\u001B[HALT")
         snap = e.snapshot.value
         assertTrue(snap.alternateScreen)
         assertEquals("ALT", snap.rows[0].joinToString("") { it.text }.trimEnd())
@@ -92,13 +99,15 @@ class DesktopTerminalTest {
     }
 
     @Test
-    fun resizePreservesContentAndClampsCursor() {
+    fun resizeReflowAndClampsCursor() {
         val e = emulator(rows = 4, cols = 10)
         e.feed("hello\r\nworld!")
         e.resize(5, 2)
         var snap = e.snapshot.value
         assertEquals(5, snap.cols)
         assertEquals(2, snap.rowCount)
+        // libvterm resize reflow：hello/world 保留，超出列寬的
+        // "!" 被截斷（與 Android termlib 同行為）。
         assertEquals("hello", snap.rows[0].joinToString("") { it.text }.trimEnd())
         assertEquals("world", snap.rows[1].joinToString("") { it.text }.trimEnd())
         assertTrue(snap.cursorCol < 5)
@@ -118,7 +127,7 @@ class DesktopTerminalTest {
         assertEquals("\u4E2D", snap.rows[0][0].text)
         assertEquals(2, snap.rows[0][0].width)
         assertEquals(0, snap.rows[0][1].width)
-        assertEquals(JvmTerminalEmulator.PALETTE[2], snap.rows[0][0].fg)
+        assertEquals(LibvtermTerminalEmulator.PALETTE[2], snap.rows[0][0].fg)
         assertEquals(2, snap.cursorCol)
         // UTF-8 位元組切一半
         val bytes = "\u6587".encodeToByteArray()
@@ -142,11 +151,11 @@ class DesktopTerminalTest {
     }
 
     @Test
-    fun oscTitleBellProgressAndDsr() {
+    fun oscTitleBellProgressModesAndDsr() {
         val sent = mutableListOf<ByteArray>()
         val bells = mutableListOf<Unit>()
         var progress: Pair<ProgressState, Int>? = null
-        val e = JvmTerminalEmulator(
+        val e = LibvtermTerminalEmulator(
             initialRows = 4, initialCols = 10,
             onKeyboardInput = { sent += it },
             onBell = { bells += Unit },
@@ -154,12 +163,23 @@ class DesktopTerminalTest {
         )
         e.feed("\u001B]2;my title\u0007")
         assertEquals("my title", e.snapshot.value.title)
+        assertEquals(0, bells.size) // OSC 結尾的 BEL 不是 bell
         e.feed("\u0007")
         assertEquals(1, bells.size)
         e.feed("\u001B]9;4;1;42\u001B\\")
         assertEquals(ProgressState.DEFAULT to 42, progress)
         e.feed("ab\u001B[6n")
         assertEquals("\u001B[1;3R", sent.last().decodeToString())
+        // DECCKM / bracketed paste 經 nativeGetModes 讀回
+        assertFalse(e.snapshot.value.applicationCursorKeys)
+        assertFalse(e.snapshot.value.bracketedPaste)
+        e.feed("\u001B[?1h\u001B[?2004h")
+        assertTrue(e.snapshot.value.applicationCursorKeys)
+        assertTrue(e.snapshot.value.bracketedPaste)
+        e.feed("\u001B[?1l\u001B[?2004l\u001B[?25l")
+        assertFalse(e.snapshot.value.applicationCursorKeys)
+        assertFalse(e.snapshot.value.bracketedPaste)
+        assertFalse(e.snapshot.value.cursorVisible)
     }
 
     @Test
