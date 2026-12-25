@@ -384,7 +384,7 @@ jobs:
   # 產不出 iOS variant；iOS klib 以本 job artifact 為證據）。
   # 簽章/真機/App Store 不做，未驗證。失敗不遮，annotation 寫死因。
   ios:
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - name: Checkout repository

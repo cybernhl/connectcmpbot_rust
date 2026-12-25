@@ -16,9 +16,10 @@ default = ["jni"]
 jni = ["dep:jni"]
 
 [dependencies]
-# 使用者 fork，已同步 upstream v0.66.2。default-features=false 避免 aws-lc-rs
+# 使用者 fork，已同步 upstream v0.67.1（2026-12-25 使用者 sync 後升 rev；
+# 含 host key rekey 拒絕、server-opened channel 預設拒絕等安全修正）。default-features=false 避免 aws-lc-rs
 # 原生 C 建置（cross compile 陷阱），改 ring backend 並逐項加回演算法。
-russh = { git = "https://github.com/cybernhl/russh", rev = "783e717f416b0d57b4d85ffb64de6853fb519634", default-features = false, features = [
+russh = { git = "https://github.com/cybernhl/russh", rev = "44cdd08", default-features = false, features = [
     "flate2",
     "ring",
     "cipher-aes-ctr",
