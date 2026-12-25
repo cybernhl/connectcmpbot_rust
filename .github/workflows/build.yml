@@ -491,7 +491,7 @@ jobs:
           set -e
           echo "::notice::ios publish rc=$RC"
           grep -E "FAILED|Execution failed for task|BUILD" /tmp/ios-publish.log | head -20 | while IFS= read -r line; do echo "::notice::$line"; done
-          exit $RC
+          [ $RC -eq 0 ] || exit $RC
           M2="$HOME/.m2/repository/com/github/cybernhl/connectcmpbot_rust"
           find "$M2" -type f | sort | tee /tmp/ios-m2-list.log
           for artifact in shared-iosarm64 shared-iossimulatorarm64 \
