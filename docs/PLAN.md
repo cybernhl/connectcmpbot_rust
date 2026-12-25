@@ -2,7 +2,7 @@
 
 最後更新：2026-12-25
 開發歷程（發源發想、里程碑、未驗證項）見 [HISTORY.md](HISTORY.md)。
-狀態：階段 0、1 完成；階段 2 真 termlib（Android，0.0.K）、SSH 可插拔介面 + russh JNI 引擎（0.0.N，JVM jar 三平台 native 五 target）與 Cbssh 引擎（0.0.O，sshlib 0.6.15 純 JVM jar，Android/Desktop 共用，22 項 capability；CI JVM smoke + Android emulator KVM instrumented + AppDemo Xvfb Desktop smoke）完成。Desktop 真 termlib、iOS 待後續批次。0.0.B–J、0.0.M 燒版勿 depend。
+狀態：階段 0、1 完成；階段 2 真 termlib（Android，0.0.K）、SSH 可插拔介面 + russh JNI 引擎（0.0.N，JVM jar 三平台 native 五 target）、Cbssh 引擎（0.0.O，sshlib 0.6.15 純 JVM jar，Android/Desktop 共用，22 項 capability）與 Desktop 真終端機（0.0.R，shared jvmMain 純 Kotlin VT emulator + Canvas cell 網格渲染，換掉純文字 fallback；CI JVM 測試 + AppDemo Xvfb 鍵盤 echo/ANSI 截圖驗證）完成。iOS 待後續批次。0.0.B–J、0.0.M、0.0.P 燒版勿 depend。
 
 ## 1. 目標
 
@@ -73,8 +73,15 @@ fork 內沒有 termlib 原始碼，它以 Maven 依賴 `org.connectbot:termlib:0
 （Apache-2.0、libvterm native）引入，且該 artifact 只有 Android 版、無 KMP
 variant。階段 2 第一批因此在 shared 內以 expect/actual 切分
 （`org.connectbot.terminal.ui` common 抽象）：Android actual 接真 termlib，
-JVM/Desktop actual 暫為純文字 fallback（標 TODO），之後以 ref 的 KMP
-termlib 移植（commonMain + libvterm JNI）或上游 KMP 化換掉 fallback；
+JVM/Desktop actual 自 0.0.R 起為 shared jvmMain 純 Kotlin VT emulator
+（`VtTerminalEmulator.kt`）+ Canvas cell 網格渲染（`Terminal.jvm.kt`）：
+ANSI 16/256/truecolor、cursor、resize、scrollback、alt screen、鍵盤
+escape sequence、隱藏 BasicTextField 承接 IME 組字。路線評估：ref KMP
+termlib 移植 + libvterm JNI 三平台 cross（五 target、JitPack 無 sudo）
+與 termlib fork KMP 化（57 檔、26 檔綁 Android API）工程量與燒版風險
+皆高；純 Kotlin 三平台同一份 bytecode、JVM 單元測試可直接驗 screen
+buffer，故選此。取捨：不做 grapheme shaping/bidi/inline image、
+selection/hyperlink 點擊，resize 不 reflow，OSC 52 clipboard 忽略。
 iOS 開 target 時需補 actual。
 
 ## 5. 分階段規劃與驗收標準

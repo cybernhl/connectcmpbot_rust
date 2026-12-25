@@ -81,6 +81,9 @@ byte stream），再擴充 SSH 可插拔介面，把 cbssh 也納入 capability
 | 0.0.M | **燒版勿 depend**：JitPack 無 sudo/apt，native 建置失敗 | — |
 | 0.0.N | JVM jar 三平台 native（windows dll、linux x86_64/aarch64 so、macos x86_64/aarch64 dylib 五 target）；CI artifact 上傳與 jar 內容/JNI symbol 驗證；cross 產物在真 Windows/macOS runner 跑 russh smoke | CI 綠、JitPack 產物實下載含五 native、AppDemo 升版 CI 綠 |
 | 0.0.O | CbsshTransport（sshlib 0.6.15 純 JVM jar，Android/Desktop 共用）：jump chain、SOCKS5 dynamic、local/remote forwarding、exec/subsystem/env、多 channel、agent forwarding、crypto preset、演算法順序、IP version、compression/keepalive/rekey、cert/sk- 簽名外包、hostkeys 學習；X11/signal/proxy 明確拋不支援。CI 加 cbssh JVM smoke（擴充 smoke server）、Android emulator（KVM，API 35 x86_64）instrumented 驗證 cbssh/russh/termlib；AppDemo 加 Xvfb Desktop 啟動 smoke + 截圖 artifact | CI run 85 全綠（build cbssh 八測 + android-emulator + Windows/macOS smoke-cross；run 84 macOS 因 runner capacity 未取得取消）；tag 0.0.O、JitPack ok，實下載 JVM jar 五 native + CbsshTransport、AAR jniLibs、sshlib 0.6.15 依賴雙 variant 傳遞皆驗；AppDemo connectbot 4ec154b 升 0.0.O，CI run 22 成功（APK + Xvfb 截圖 artifact） |
+| 0.0.P | **燒版勿 depend**：Desktop 真終端機首版（純 Kotlin VT emulator，eff8e42/538dad6），但 JitPack 落舊 default build image，舊 sdkmanager 在 JDK21 缺 JAXB 裝不了 NDK、ubuntu-22.04 版 llvm-mingw 在舊 glibc 跑不了，建置失敗且被快取 | CI run 88 build/android-emulator 綠（DESKTOP-TERMLIB-TEST-OK）、smoke-cross 被後續 push 取代；JitPack 失敗 |
+| 0.0.Q | jitpack.yml 修兩種 build image 都能建：NDK 裝失敗直下載官方 r27c zip 備援、llvm-mingw 改 ubuntu-20.04 版；Desktop 終端機同 P | CI run 89 build/android-emulator/Windows smoke-cross 綠（macOS runner capacity 未取得）；JitPack ok，實下載 shared-jvm 含 JvmTerminalEmulator/VtSnapshot/Terminal_jvmKt、comm-jvm 五 native；AppDemo Xvfb 抓到 IME 首字重複（echo-hello 變 eecho-hello） |
+| 0.0.R | Desktop IME 輸入改增量送出修首字重複（BasicTextField 每字清空重設在 Desktop 有 race） | CI run 90 build/android-emulator/Windows smoke-cross 綠、macOS smoke-cross 無 failure annotation；JitPack ok 實下載驗證同 Q；AppDemo connectbot d6faf54 升 0.0.R，CI run 24 成功：desktop-xvfb 鍵盤 echo OK（exact marker）、截圖相異顏色 809、screenshot artifact |
 
 過程紀要：
 
@@ -99,9 +102,12 @@ byte stream），再擴充 SSH 可插拔介面，把 cbssh 也納入 capability
 ## 4. 未驗證 / 未做
 
 - Android 實機 russh 真連線與 termlib 渲染/輸入。
-- Desktop 真終端機（目前純文字 fallback）、Desktop shell 操作與
-  焦點/IME 細節、Desktop 打包發行；macOS x86_64 dylib 與
-  linux-aarch64 so 只驗生出 + symbol，未在對應架構載入。
+- Desktop 真終端機已做（0.0.R 純 Kotlin VT emulator，Xvfb 驗
+  ANSI 渲染/鍵盤 echo/方向鍵 escape）；真桌面 IME 組字、GPU、
+  焦點手感、Desktop shell 操作與打包發行未驗；selection、
+  grapheme shaping/bidi、inline image 未做，resize 不 reflow。
+  macOS x86_64 dylib 與 linux-aarch64 so 只驗生出 + symbol，
+  未在對應架構載入。
 - iOS target 未開，cinterop + Rust staticlib C ABI 未動。
 - cbssh 未接：X11、channel signal（sshlib 無 API）、proxy 連線、
   外部 ssh-agent 認證、PIV、GSSAPI、unix socket forwarding；
