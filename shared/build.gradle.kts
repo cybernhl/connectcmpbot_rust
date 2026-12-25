@@ -131,3 +131,13 @@ compose.resources {
 
 // Room KSP 只掛 per-target：commonMainMetadata 產物含 actual Impl，
 // 掛進 commonMain 會與 per-target 產物 Redeclaration（Kotlin 2.4 實測）。
+
+// 測試輸出全開：Desktop termlib JVM 測試證據（DESKTOP-TERMLIB-TEST-OK）
+// 與失敗訊息直接進 CI log，CI 以 marker grep 確認測試真的有執行。
+tasks.withType<Test>().configureEach {
+    testLogging {
+        events("passed", "failed", "skipped")
+        showStandardStreams = true
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
+}
