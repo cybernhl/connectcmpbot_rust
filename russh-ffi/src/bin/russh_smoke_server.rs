@@ -283,7 +283,7 @@ async fn main() {
         ],
         ..Default::default()
     };
-    let socket = TcpListener::bind(("127.0.0.1", port)).await.expect("bind");
+    let socket = TcpListener::bind(("0.0.0.0", port)).await.expect("bind");
     println!("SMOKE-SERVER-LISTENING {port}");
     let mut server = SmokeServer::default();
     server

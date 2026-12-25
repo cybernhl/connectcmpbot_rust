@@ -192,10 +192,10 @@ class CbsshSmokeTest {
         }
         connectPassword(
             transport,
-            // 目標用 localhost 與跳板 127.0.0.1 區分（同 server 兩跳，
-            // endpoint 字串不同才不觸發 cycle 檢查）。
+            // 目標用 127.0.0.2 與跳板 127.0.0.1 區分（同 server 兩跳，
+            // endpoint 不同才不觸發 cycle 檢查；server 綁 0.0.0.0）。
             SshConnectionConfig(
-                hostname = "localhost", port = port!!, username = "demo",
+                hostname = "127.0.0.2", port = port!!, username = "demo",
             ).copy(jumpHosts = listOf(JumpHost("127.0.0.1", port!!, "demo"))),
         )
         assertTrue(withTimeout(15_000) { received.await() }.contains("SMOKE-OK"))
