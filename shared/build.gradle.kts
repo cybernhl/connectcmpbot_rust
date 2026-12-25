@@ -184,6 +184,14 @@ ksp {
     arg("room.generateKotlin", "true")
 }
 
+// commonMain srcDir 指向 KSP metadata 產物，compile task 須明示相依，
+// 否則 Gradle implicit dependency 檢查失敗（CI run 123 實證）。
+tasks.configureEach {
+    if (name.startsWith("compile") && name.contains("Kotlin")) {
+        dependsOn("kspCommonMainKotlinMetadata")
+    }
+}
+
 compose.resources {
     publicResClass = true
     packageOfResClass = "org.connectbot"
