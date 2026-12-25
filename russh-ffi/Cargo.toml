@@ -3,11 +3,17 @@ name = "russh-ffi"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "JNI bridge exposing russh (cybernhl fork) to shared-communication RusshTransport"
+description = "JNI (JVM/Android) + C ABI (iOS cinterop) bridge exposing russh (cybernhl fork) to shared-communication RusshTransport"
 
 [lib]
 name = "russh_ffi"
-crate-type = ["cdylib", "rlib"]
+# cdylib: JNI (JVM/Android); staticlib: iOS cinterop (build with
+# --no-default-features so the jni crate is not pulled into iOS).
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["jni"]
+jni = ["dep:jni"]
 
 [dependencies]
 # 使用者 fork，已同步 upstream v0.66.2。default-features=false 避免 aws-lc-rs
@@ -28,7 +34,7 @@ russh = { git = "https://github.com/cybernhl/russh", rev = "783e717f416b0d57b4d8
     "hash-sha1",
 ] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util"] }
-jni = "0.21"
+jni = { version = "0.21", optional = true }
 
 rand = { version = "0.10", features = ["thread_rng"] }
 
