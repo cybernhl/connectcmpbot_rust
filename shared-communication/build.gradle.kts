@@ -67,6 +67,28 @@ kotlin {
         jvmMain.get().dependsOn(jvmAndroidMain)
         androidMain.get().dependsOn(jvmAndroidMain)
 
+        // iOS source set 明示建立：手動 jvmAndroidMain dependsOn 使
+        // default hierarchy template 未自動套用，iosMain 不會自己
+        // 出現（macOS CI run 107：expect 無 actual）。手動接線
+        // iosMain -> commonMain、target main -> iosMain，test 同理。
+        if (isMacHost) {
+            val commonTestSourceSet = getByName("commonTest")
+            val iosMain by creating {
+                dependsOn(commonMain.get())
+            }
+            val iosTest by creating {
+                dependsOn(commonTestSourceSet)
+            }
+            configureEach {
+                if (name == "iosArm64Main" || name == "iosSimulatorArm64Main") {
+                    dependsOn(iosMain)
+                }
+                if (name == "iosArm64Test" || name == "iosSimulatorArm64Test") {
+                    dependsOn(iosTest)
+                }
+            }
+        }
+
         // cbssh：org.connectbot.sshlib:sshlib 是純 JVM jar（standard-jvm），
         // Android 與 Desktop 共用同一座標。掛在 jvmMain/androidMain 兩邊，
         // 確保發布 metadata 的兩個 variant 都帶 transitive 依賴。

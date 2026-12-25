@@ -84,13 +84,24 @@ kotlin {
         }
         jvmMain.get().dependsOn(libvtermMain)
         if (isMacHost) {
-            // iosMain 由 default hierarchy template 在 target 建立後才
-            // 出現，sourceSets 設定階段 getByName/by getting 都找不到
-            // （macOS CI run 104/105 實測）；configureEach 在 source
-            // set 被加入時才掛 dependsOn。
+            // iosMain 明示建立：手動 libvtermMain dependsOn 使 default
+            // hierarchy template 未自動套用，iosMain 不會自己出現
+            // （macOS CI run 104/105/107 實測）。手動接線
+            // iosMain -> libvtermMain、target main -> iosMain，
+            // iosTest -> commonTest、target test -> iosTest。
+            val commonTestSourceSet = getByName("commonTest")
+            val iosMain by creating {
+                dependsOn(libvtermMain)
+            }
+            val iosTest by creating {
+                dependsOn(commonTestSourceSet)
+            }
             configureEach {
-                if (name == "iosMain") {
-                    dependsOn(libvtermMain)
+                if (name == "iosArm64Main" || name == "iosSimulatorArm64Main") {
+                    dependsOn(iosMain)
+                }
+                if (name == "iosArm64Test" || name == "iosSimulatorArm64Test") {
+                    dependsOn(iosTest)
                 }
             }
         }
