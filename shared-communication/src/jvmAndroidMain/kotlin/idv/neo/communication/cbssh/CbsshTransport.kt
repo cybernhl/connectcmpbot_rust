@@ -539,12 +539,24 @@ class CbsshTransport(
             name: String,
             instruction: String,
             prompts: List<KeyboardInteractiveCallback.Prompt>,
-        ): List<String>? = callbacks.onKeyboardInteractive(
-            hop.hostname,
-            name.ifEmpty { null },
-            instruction.ifEmpty { null },
-            prompts.map { KeyboardInteractivePrompt(it.text, it.echo) },
-        )
+        ): List<String>? {
+            callbacks.onKeyboardInteractive(
+                hop.hostname,
+                name.ifEmpty { null },
+                instruction.ifEmpty { null },
+                prompts.map { KeyboardInteractivePrompt(it.text, it.echo) },
+            )?.let { return it }
+            // sshlib 在 password 與 keyboard-interactive 都可用時只試
+            // keyboard-interactive（preferPasswordAuth 則只試 password）；
+            // app 未實作 kbd 時以 password 回答單一 prompt，
+            // 比照 OpenSSH / ConnectBot 的 kbd 密碼提示行為。
+            if (prompts.size == 1) {
+                callbacks.onPasswordNeeded(hop.hostname, hop.username)?.let {
+                    return listOf(it)
+                }
+            }
+            return null
+        }
 
         override suspend fun onPasswordNeeded(): String? =
             callbacks.onPasswordNeeded(hop.hostname, hop.username)
