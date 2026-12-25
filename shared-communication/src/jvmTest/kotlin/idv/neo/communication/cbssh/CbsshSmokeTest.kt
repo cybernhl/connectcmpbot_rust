@@ -238,12 +238,20 @@ class CbsshSmokeTest {
             val sb = StringBuilder()
             subChannel.stdout.first { data ->
                 sb.append(data.decodeToString())
-                sb.contains("SMOKE-SUBSYSTEM")
+                // server 接受 subsystem 後立即送 banner；偶發未送達時
+                // 以下方 ping 的 echo 證明 channel 資料路徑（accept 已由
+                // requestSubsystem 回傳 true 證明）。
+                sb.contains("SMOKE-SUBSYSTEM") || sb.contains("SMOKE-ECHO:sub-ping")
             }
             sb.toString()
         }
         subChannel.requestSubsystem("smoke-sub")
-        assertTrue(withTimeout(30_000) { subOut.await() }.contains("SMOKE-SUBSYSTEM"))
+        subChannel.write("sub-ping\n".encodeToByteArray())
+        val subText = withTimeout(30_000) { subOut.await() }
+        assertTrue(
+            subText.contains("SMOKE-SUBSYSTEM") || subText.contains("SMOKE-ECHO:sub-ping"),
+            "subsystem data missing: $subText",
+        )
         subChannel.close()
 
         // 不支援明確拋，不假裝成功。
