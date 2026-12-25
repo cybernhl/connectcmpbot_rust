@@ -75,10 +75,15 @@ class DesktopConnectionPathTest {
         password: String?,
         hostKeyPromptCount: java.util.concurrent.atomic.AtomicInteger? = null,
     ) {
+        var lastHostKeyPrompt: PromptRequest.HostKey? = null
         while (true) {
             when (val prompt = bridge.promptManager.promptState.value) {
                 is PromptRequest.HostKey -> {
-                    hostKeyPromptCount?.incrementAndGet()
+                    // 同一 prompt 可能被輪詢多次，只計一次。
+                    if (prompt !== lastHostKeyPrompt) {
+                        lastHostKeyPrompt = prompt
+                        hostKeyPromptCount?.incrementAndGet()
+                    }
                     bridge.promptManager.respond(true)
                 }
                 is PromptRequest.Password -> bridge.promptManager.respond(password)
