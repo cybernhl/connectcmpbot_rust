@@ -7,22 +7,24 @@ import org.connectbot.terminal.CellRun
 import org.connectbot.terminal.CursorPosition
 import org.connectbot.terminal.ScreenCell
 import org.connectbot.terminal.TermRect
+import org.connectbot.terminal.LibvtermNative
 import org.connectbot.terminal.TerminalCallbacks
-import org.connectbot.terminal.TerminalNative
 import org.connectbot.terminal.TerminalProperty
+import org.connectbot.terminal.createLibvtermNative
 
 /**
- * Desktop (JVM) 終端機 emulator：libvterm JNI 路線（0.0.S 起主線）。
+ * libvterm 終端機 emulator（libvtermMain：Desktop/JVM + iOS 共用，
+ * 0.0.S 起主線，0.0.V 擴到 iOS）。
  *
  * 路線調整（2026-12-25 使用者定）：0.0.P–0.0.R 的純 Kotlin VT
  * emulator 抽到 `kotlin-terminal` branch 保留，主線改回
- * russh + termlib（libvterm JNI）——Desktop 與 Android（真 termlib
- * 0.4.0，底層同為 libvterm）共用同一套 VT 行為。Native 層重用 ref
- * KMP termlib 移植的 Terminal.cpp JNI wrapper（使用者舊 Windows
- * MinGW 版可動），五 target（linux/windows/macos）進 shared JVM jar
- * 的 `/native/<os>-<arch>/`，見 cpp/ 與 shared/build.gradle.kts。
+ * russh + termlib（libvterm）——Desktop、iOS 與 Android（真 termlib
+ * 0.4.0，底層同為 libvterm）共用同一套 VT 行為，不用純 Kotlin
+ * emulator。Native 橋接分平台：JVM 經 JNI（Terminal.cpp，五 target
+ * 進 shared JVM jar），iOS 經 cinterop 接 libvterm staticlib C ABI
+ * （cb_term，邏輯對齊 Terminal.cpp），見 [LibvtermNative]。
  *
- * 本層只做對接：common 抽象 [TerminalEmulator] ↔ TerminalNative。
+ * 本層只做對接：common 抽象 [TerminalEmulator] ↔ [LibvtermNative]。
  * - 畫面：writeInput/resize 後以 nativeGetCell 逐格拉 snapshot
  *   （[TermSnapshot]）給 Canvas 渲染，資料來源是 libvterm screen。
  * - scrollback/cursor/title/alt screen：libvterm screen callbacks。
@@ -92,14 +94,14 @@ internal class LibvtermTerminalEmulator(
     private val onProgressChange: (ProgressState, Int) -> Unit = { _, _ -> },
 ) : TerminalEmulator, TerminalCallbacks {
 
-    private val lock = Any()
+    private val lock = TermLock()
 
     override var rows: Int = initialRows.coerceAtLeast(1)
         private set
     override var cols: Int = initialCols.coerceAtLeast(1)
         private set
 
-    // 狀態欄位必須宣告在 native 之前：TerminalNative 建構期間
+    // 狀態欄位必須宣告在 native 之前：native 建構期間
     // libvterm reset 就可能同步觸發 callbacks。
     private val scrollback = ArrayDeque<List<TermCell>>()
     private var cursorRow = 0
@@ -112,7 +114,7 @@ internal class LibvtermTerminalEmulator(
     // native 呼叫返回後才執行，見檔頭。
     private val pendingEvents = mutableListOf<() -> Unit>()
 
-    private val native = TerminalNative(this)
+    private val native: LibvtermNative = createLibvtermNative(this)
     private val cellRun = CellRun()
 
     private val _snapshot: MutableStateFlow<TermSnapshot>
@@ -132,12 +134,12 @@ internal class LibvtermTerminalEmulator(
     override fun writeInput(buffer: ByteArray, offset: Int, length: Int) {
         val safeOffset = offset.coerceIn(0, buffer.size)
         val safeLength = length.coerceIn(0, buffer.size - safeOffset)
-        val events: List<() -> Unit>
-        synchronized(lock) {
+        val events = lock.withLock {
             native.writeInput(buffer, safeOffset, safeLength)
             _snapshot.value = snapshotLocked()
-            events = pendingEvents.toList()
+            val queued = pendingEvents.toList()
             pendingEvents.clear()
+            queued
         }
         events.forEach { it() }
     }
@@ -149,8 +151,7 @@ internal class LibvtermTerminalEmulator(
     override fun resize(columns: Int, rows: Int) {
         val newCols = columns.coerceAtLeast(1)
         val newRows = rows.coerceAtLeast(1)
-        val events: List<() -> Unit>
-        synchronized(lock) {
+        val events = lock.withLock {
             if (newCols != cols || newRows != this.rows) {
                 cols = newCols
                 this.rows = newRows
@@ -161,14 +162,15 @@ internal class LibvtermTerminalEmulator(
                 cursorCol = cursorCol.coerceIn(0, newCols - 1)
                 _snapshot.value = snapshotLocked()
             }
-            events = pendingEvents.toList()
+            val queued = pendingEvents.toList()
             pendingEvents.clear()
+            queued
         }
         events.forEach { it() }
     }
 
     fun close() {
-        synchronized(lock) {
+        lock.withLock {
             native.close()
         }
     }
@@ -179,7 +181,7 @@ internal class LibvtermTerminalEmulator(
             List(cols) { col ->
                 val width = native.getCell(row, col, cellRun)
                 TermCell(
-                    text = if (width == 0) "" else String(cellRun.chars, 0, cellRun.runLength),
+                    text = if (width == 0) "" else cellRun.chars.concatToString(0, cellRun.runLength),
                     fg = argb(cellRun.fgRed, cellRun.fgGreen, cellRun.fgBlue),
                     bg = argb(cellRun.bgRed, cellRun.bgGreen, cellRun.bgBlue),
                     bold = cellRun.bold,

@@ -121,7 +121,7 @@ jobs:
           done
           SHARED_JAR=$(find shared/build -path "*jvm*" -name "*.jar" | head -1)
           echo "SHARED_JAR=$SHARED_JAR"
-          for cls in org/connectbot/terminal/ui/LibvtermTerminalEmulator.class org/connectbot/terminal/ui/TermSnapshot.class org/connectbot/terminal/ui/Terminal_jvmKt.class org/connectbot/terminal/TerminalNative.class; do
+          for cls in org/connectbot/terminal/ui/LibvtermTerminalEmulator.class org/connectbot/terminal/ui/TermSnapshot.class org/connectbot/terminal/ui/Terminal_jvmKt.class org/connectbot/terminal/ui/LibvtermTerminalKt.class org/connectbot/terminal/TerminalNative.class; do
             unzip -l "$SHARED_JAR" | grep -q "$cls" || { echo "::error::shared JVM jar 缺 $cls"; unzip -l "$SHARED_JAR" | grep terminal || true; exit 1; }
             echo "shared jar contains $cls"
           done
@@ -373,6 +373,134 @@ jobs:
           for f in emulator.log /tmp/cargo-emu.log /tmp/smoke-server.log; do
             [ -f "$f" ] || continue
             msg=$(grep -E "FAILED|FAILURE|error|Error|Exception|Caused by|What went wrong|tests completed" -A 4 "$f" | tail -80 | sed 's/%/%25/g' | paste -sd'|' - | sed 's/|/%0A/g')
+            [ -n "$msg" ] && echo "::error file=$f::$msg"
+          done
+          exit 0
+
+  # iOS（0.0.V）：macOS runner 上開 iosArm64/iosSimulatorArm64 target，
+  # russh cinterop staticlib + libvterm staticlib（cb_term）真編譯，
+  # simulator test 真連 host smoke server，framework link，
+  # publishToMavenLocal 驗證 iOS klib 產物（JitPack 是 Linux，
+  # 產不出 iOS variant；iOS klib 以本 job artifact 為證據）。
+  # 簽章/真機/App Store 不做，未驗證。失敗不遮，annotation 寫死因。
+  ios:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Show Xcode / simulator
+        shell: bash
+        run: |
+          xcodebuild -version
+          xcrun simctl list devices available | head -20
+
+      # cb_term C ABI host 測試：不需 iOS SDK，先證明 wrapper 邏輯。
+      - name: cb_term host test
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/cbterm-obj
+          for src in encoding keyboard mouse parser pen screen state unicode vterm; do
+            clang -O2 -Ishared/src/jvmMain/cpp/libvterm/include \
+              -c "shared/src/jvmMain/cpp/libvterm/src/$src.c" -o "/tmp/cbterm-obj/$src.o"
+          done
+          clang++ -std=c++17 -O2 -Ishared/src/iosMain/cpp \
+            -Ishared/src/jvmMain/cpp/libvterm/include \
+            shared/src/iosMain/cpp/host-test/cb_term_host_test.cpp \
+            shared/src/iosMain/cpp/cb_term.cpp /tmp/cbterm-obj/*.o \
+            -o /tmp/cb_term_host_test
+          /tmp/cb_term_host_test | tee /tmp/cb-term-host.log
+          grep -q "CB-TERM-HOST-TEST-OK" /tmp/cb-term-host.log
+
+      - name: Build and start SSH smoke server (host)
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --release --manifest-path russh-ffi/Cargo.toml --bin russh_smoke_server 2>&1 | tee /tmp/cargo-ios.log
+          ./russh-ffi/target/release/russh_smoke_server 2222 > /tmp/smoke-server.log 2>&1 &
+          echo $! > /tmp/smoke-server.pid
+          for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log && break; sleep 1; done
+          cat /tmp/smoke-server.log
+          grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log
+
+      # simulator test（russh 真連線 + cbssh 不支援 + libvterm emulator）
+      # + iosArm64 編譯 + framework link（simulator/device 兩份）。
+      # SIMCTL_CHILD_ 前綴讓 simctl spawn 把 port 傳進 simulator test 程序。
+      - name: iOS simulator tests + framework link
+        timeout-minutes: 40
+        shell: bash
+        run: |
+          set -o pipefail
+          set +e
+          RUSSH_SMOKE_PORT=2222 SIMCTL_CHILD_RUSSH_SMOKE_PORT=2222 \
+          ./gradlew :shared-communication:iosSimulatorArm64Test :shared:iosSimulatorArm64Test \
+            :shared-communication:compileKotlinIosArm64 :shared:compileKotlinIosArm64 \
+            :shared:linkDebugFrameworkIosSimulatorArm64 :shared:linkDebugFrameworkIosArm64 \
+            --console=plain --stacktrace 2>&1 | tee /tmp/ios-build.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          echo "::notice::ios gradle rc=$RC"
+          grep -E "IOS-[A-Z-]+-OK|IOS-[A-Z-]+-SKIP|CB-TERM-HOST-TEST-OK|FAILED|tests completed" /tmp/ios-build.log | head -30 | while IFS= read -r line; do echo "::notice::$line"; done
+          if [ $RC -eq 0 ]; then
+            for marker in IOS-CAPABILITIES-OK IOS-CBSSH-UNSUPPORTED-OK IOS-RUSSH-SMOKE-OK IOS-LIBVTERM-TEST-OK; do
+              grep -q "$marker" /tmp/ios-build.log || { echo "::error::iOS marker 缺失: $marker（測試未執行或被跳過）"; exit 1; }
+            done
+          fi
+          exit $RC
+
+      # macOS publish：驗證 iOS klib 真的產出（shared/shared-communication
+      # 的 iosarm64 + iossimulatorarm64 variant），列出並上傳 artifact。
+      - name: Verify publishToMavenLocal iOS klibs (macOS)
+        shell: bash
+        run: |
+          set -o pipefail
+          ./gradlew :shared-communication:publishToMavenLocal :shared:publishToMavenLocal \
+            --console=plain --stacktrace 2>&1 | tee /tmp/ios-publish.log
+          M2="$HOME/.m2/repository/com/github/cybernhl/connectcmpbot_rust"
+          find "$M2" -type f | sort | tee /tmp/ios-m2-list.log
+          for artifact in shared-iosarm64 shared-iossimulatorarm64 \
+              shared-communication-iosarm64 shared-communication-iossimulatorarm64; do
+            ls "$M2/$artifact"/*/  >/dev/null 2>&1 || { echo "::error::publish 缺 iOS artifact: $artifact"; exit 1; }
+            echo "iOS artifact ok: $artifact"
+          done
+          echo "::notice::iOS klib publish verified on macOS (JitPack Linux cannot produce iOS variant)"
+
+      - name: Upload iOS klib + framework artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-klibs-framework
+          path: |
+            ~/.m2/repository/com/github/cybernhl/connectcmpbot_rust/shared-iosarm64/**
+            ~/.m2/repository/com/github/cybernhl/connectcmpbot_rust/shared-iossimulatorarm64/**
+            ~/.m2/repository/com/github/cybernhl/connectcmpbot_rust/shared-communication-iosarm64/**
+            ~/.m2/repository/com/github/cybernhl/connectcmpbot_rust/shared-communication-iossimulatorarm64/**
+            shared/build/bin/iosSimulatorArm64/debugFramework/**
+            shared/build/bin/iosArm64/debugFramework/**
+          if-no-files-found: error
+
+      - name: Surface failure summary
+        if: failure()
+        shell: bash
+        run: |
+          for f in /tmp/cargo-ios.log /tmp/ios-build.log /tmp/ios-publish.log /tmp/cb-term-host.log /tmp/smoke-server.log; do
+            [ -f "$f" ] || continue
+            msg=$({ grep -E "^e: |error:|FAILED|FAILURE:|What went wrong|Caused by|undefined|Undefined symbols|linker|Could not|Unresolved|Exception" -A 6 "$f" || true; } | tail -100 | sed 's/%/%25/g' | paste -sd'|' - | sed 's/|/%0A/g')
             [ -n "$msg" ] && echo "::error file=$f::$msg"
           done
           exit 0

@@ -75,5 +75,5 @@ internal class CellRun {
     /**
      * Get the characters as a String.
      */
-    fun getCharsAsString(): String = String(chars, 0, chars.size)
+    fun getCharsAsString(): String = chars.concatToString()
 }

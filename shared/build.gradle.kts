@@ -13,12 +13,15 @@ plugins {
 // JitPack 發布：版號字母遞增（0.0.A 起步），正式版號由專案主人自己改。
 // JitPack 以 git tag 為版本，座標 com.github.cybernhl.connectcmpbot_rust:shared:<tag>。
 group = "com.github.cybernhl.connectcmpbot_rust"
-version = "0.0.U"
+version = "0.0.V"
+
+val isMacHost: Boolean =
+    System.getProperty("os.name").lowercase().contains("mac")
 
 kotlin {
     jvmToolchain(17)
     jvm()
-    
+
     androidLibrary {
        namespace = "org.connectbot"
        // API 37 起 platform 帶 minor 版號（android-37.1）；termlib 0.4.0 AAR
@@ -46,18 +49,44 @@ kotlin {
        }
     }
 
-//    val xcfName = "shared"
-//    listOf(
-//        iosArm64(),
-//        iosSimulatorArm64()
-//    ).forEach { iosTarget ->
-//        iosTarget.binaries.framework {
-//            baseName = xcfName
-//            isStatic = true
-//        }
-//    }
-    
+    // iOS target（0.0.V）：libvterm staticlib cinterop（cb_term）+
+    // russh cinterop（shared-communication），framework "Shared" 給
+    // AppDemo iosApp 殼。Kotlin/Native iOS target 只能在 macOS host
+    // 建置，Linux/JitPack 上不開（publish 不含 iOS variant，見
+    // docs/PLAN.md；iOS klib 由 macOS CI 產出驗證）。
+    if (isMacHost) {
+        listOf(iosArm64(), iosSimulatorArm64()).forEach { iosTarget ->
+            iosTarget.binaries.framework {
+                baseName = "Shared"
+                isStatic = true
+            }
+            iosTarget.compilations.getByName("main") {
+                cinterops {
+                    val cbTerm by creating {
+                        defFile(
+                            layout.buildDirectory.file(
+                                "generated/cinterop/cb_term/${iosTarget.name}.def"
+                            )
+                        )
+                        packageName = "org.connectbot.terminal.cinterop"
+                    }
+                }
+            }
+        }
+    }
+
     sourceSets {
+        // libvtermMain：Desktop(JVM) + iOS 共用的 libvterm emulator/渲染
+        // （Android 用真 termlib AAR，不進此 source set）。平台差異只在
+        // LibvtermNative actual（JNI / cinterop）與 TermLock actual。
+        val libvtermMain by creating {
+            dependsOn(commonMain.get())
+        }
+        jvmMain.get().dependsOn(libvtermMain)
+        if (isMacHost) {
+            getByName("iosMain").dependsOn(libvtermMain)
+        }
+
         commonMain.dependencies {
 
             implementation(libs.kotlin.stdlib)
@@ -117,6 +146,10 @@ dependencies {
     // Room KMP: compiler 須 per-target 掛載，單一 ksp(...) 在 KMP 下不生效。
     add("kspAndroid", libs.androidx.room.compiler)
     add("kspJvm", libs.androidx.room.compiler)
+    if (isMacHost) {
+        add("kspIosArm64", libs.androidx.room.compiler)
+        add("kspIosSimulatorArm64", libs.androidx.room.compiler)
+    }
 }
 
 ksp {
@@ -349,5 +382,72 @@ kotlin {
 tasks.configureEach {
     if (name.contains("ProcessResources") || name == "jvmJar") {
         dependsOn(buildCbTermNativeJvm)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// iOS libvterm staticlib + cinterop def 生成（0.0.V，macOS host only）
+//
+// cb_term.cpp（C ABI，邏輯對齊 Desktop JNI 的 Terminal.cpp）+ vendored
+// libvterm（與 Desktop 共用 jvmMain/cpp/libvterm 同一份原始碼）以
+// Xcode clang 編成 libcb_term.a，cinterop def 以絕對路徑指向 header
+// 與 staticlib（per-target 生成）。linkerOpts -lc++：cb_term 是 C++。
+// deployment target 15.0（與 russh staticlib / AppDemo 一致）。
+// ---------------------------------------------------------------------------
+
+if (isMacHost) {
+    val iosCbTermTargets = listOf(
+        // target 名, xcrun sdk, 最低版本旗標
+        Triple("iosArm64", "iphoneos", "-mios-version-min=15.0"),
+        Triple("iosSimulatorArm64", "iphonesimulator", "-mios-simulator-version-min=15.0"),
+    )
+    for ((targetName, sdk, minVersionFlag) in iosCbTermTargets) {
+        val nativeOutDir = layout.buildDirectory.dir("native/ios/$targetName")
+        val defFile = layout.buildDirectory.file("generated/cinterop/cb_term/$targetName.def")
+        val buildTask = tasks.register<Exec>(
+            "buildCbTermStaticlib${targetName.replaceFirstChar { it.uppercase() }}"
+        ) {
+            notCompatibleWithConfigurationCache("cb_term iOS staticlib build captures script paths")
+            inputs.dir(layout.projectDirectory.dir("src/iosMain/cpp"))
+            inputs.dir(cbTermCppDir.dir("libvterm"))
+            outputs.dir(nativeOutDir)
+            outputs.file(defFile)
+            val cppDir = layout.projectDirectory.dir("src/iosMain/cpp").asFile.absolutePath
+            val libvtermDir = cbTermCppDir.dir("libvterm").asFile.absolutePath
+            val outDir = nativeOutDir.get().asFile
+            val def = defFile.get().asFile
+            val workDir = layout.buildDirectory.dir("cbTermIos/$targetName").get().asFile
+            commandLine(
+                "bash", "-euo", "pipefail", "-c", """
+                SDK_PATH=$(xcrun --sdk $sdk --show-sdk-path)
+                echo "cb_term $targetName sdk=$sdk path=${'$'}SDK_PATH"
+                rm -rf "${workDir.absolutePath}"
+                mkdir -p "${workDir.absolutePath}" "${outDir.absolutePath}" "${def.parentFile.absolutePath}"
+                for src in encoding keyboard mouse parser pen screen state unicode vterm; do
+                  clang -O2 -arch arm64 -isysroot "${'$'}SDK_PATH" $minVersionFlag \
+                    -I"$libvtermDir/include" \
+                    -c "$libvtermDir/src/${'$'}src.c" -o "${workDir.absolutePath}/${'$'}src.o"
+                done
+                clang++ -O2 -std=c++17 -arch arm64 -isysroot "${'$'}SDK_PATH" $minVersionFlag \
+                  -I"$cppDir" -I"$libvtermDir/include" \
+                  -c "$cppDir/cb_term.cpp" -o "${workDir.absolutePath}/cb_term.o"
+                ar rcs "${outDir.absolutePath}/libcb_term.a" "${workDir.absolutePath}"/*.o
+                cat > "${def.absolutePath}" <<DEF
+                headers = cb_term.h
+                headerFilter = cb_term.h
+                compilerOpts = -I$cppDir
+                staticLibraries = libcb_term.a
+                libraryPaths = ${outDir.absolutePath}
+                linkerOpts = -lc++
+                DEF
+                ls -la "${outDir.absolutePath}"
+                cat "${def.absolutePath}"
+                """.trimIndent(),
+            )
+        }
+        tasks.matching {
+            it.name.startsWith("cinteropCbTerm") &&
+                it.name.contains(targetName.replaceFirstChar { c -> c.uppercase() })
+        }.configureEach { dependsOn(buildTask) }
     }
 }

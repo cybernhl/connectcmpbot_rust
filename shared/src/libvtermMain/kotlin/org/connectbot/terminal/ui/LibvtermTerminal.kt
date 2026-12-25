@@ -57,12 +57,13 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 
 /**
- * JVM/Desktop actual：真終端機渲染（0.0.P 換掉純文字 fallback）。
+ * libvterm 終端機渲染（libvtermMain：Desktop/JVM + iOS 共用，
+ * actual 在各平台 Terminal.*.kt 委派本 composable）。
  *
- * - Emulator：[LibvtermTerminalEmulator] libvterm JNI（0.0.S 主線
- *   路線，純 Kotlin 版保留在 kotlin-terminal branch），ANSI 顏色/
- *   cursor/alt screen/scrollback/resize 由 libvterm 處理，snapshot
- *   逐格拉取渲染。
+ * - Emulator：[LibvtermTerminalEmulator] libvterm（JVM JNI / iOS
+ *   cinterop staticlib，0.0.S 主線路線，純 Kotlin 版保留在
+ *   kotlin-terminal branch），ANSI 顏色/cursor/alt screen/
+ *   scrollback/resize 由 libvterm 處理，snapshot 逐格拉取渲染。
  * - 渲染：Canvas 依 cell 網格畫背景與文字 run，cursor 區塊 + 閃爍，
  *   未聚焦時 cursor 空心框；滑鼠滾輪捲 scrollback。
  * - 輸入分工（參照 docs/HISTORY.md 1.2 與 ref 焦點修法）：
@@ -71,23 +72,16 @@ import kotlinx.coroutines.delay
  *   onPreviewKeyEvent 先攔截轉 escape sequence，不進 IME。
  *   焦點：進畫面自動 requestFocus（延遲重試一次，Desktop 視窗
  *   尚未 active 時第一次常失敗）、點終端機任意處重新聚焦。
- * - 貼上：Ctrl+Shift+V / Shift+Insert，bracketed paste 模式加標記。
+ * - 貼上：Ctrl+Shift+V / Shift+Insert（Desktop），iOS 雙擊貼上
+ *   （[enableDoubleTapPaste]），bracketed paste 模式加標記，
+ *   剪貼簿經 LocalClipboardManager（iOS UIPasteboard）。
  *   Selection 複製未做（已知取捨，見 emulator 檔頭）。
+ * - iOS 軟體鍵盤：BasicTextField 保持 sentinel 前綴，退格刪到
+ *   sentinel 以下時送 DEL（空欄位退格不會觸發 onValueChange，
+ *   不做 sentinel 的話 iOS 退格永遠送不出去）；Return 送 CR；
+ *   KeyboardOptions 關 autocorrect/大寫（shell 輸入不可被改字）。
+ *   IME 手感未經真機驗證（simulator/真機待驗）。
  */
-
-actual fun createTerminalEmulator(
-    initialRows: Int,
-    initialCols: Int,
-    onKeyboardInput: (ByteArray) -> Unit,
-    onBell: () -> Unit,
-    onProgressChange: (ProgressState, Int) -> Unit,
-): TerminalEmulator = LibvtermTerminalEmulator(
-    initialRows = initialRows,
-    initialCols = initialCols,
-    keyboardInputCallback = onKeyboardInput,
-    onBell = onBell,
-    onProgressChange = onProgressChange,
-)
 
 /**
  * 鍵盤事件轉終端機 bytes。回傳 null 表示不處理（交給 IME 文字路徑）。
@@ -201,24 +195,27 @@ private fun keyLetter(key: Key): Char? = when (key) {
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-actual fun Terminal(
+internal fun LibvtermTerminal(
     terminalEmulator: TerminalEmulator,
     modifier: Modifier,
     initialFontSize: TextUnit,
     modifierManager: ModifierManager?,
     delKeyMode: DelKeyMode,
     keyboardEnabled: Boolean,
+    enableDoubleTapPaste: Boolean = false,
 ) {
     val emulator = terminalEmulator as LibvtermTerminalEmulator
     val snapshot by emulator.snapshot.collectAsState()
     val focusRequester = remember { FocusRequester() }
     var focused by remember { mutableStateOf(false) }
     var scrollOffset by remember { mutableIntStateOf(0) }
-    var imeValue by remember { mutableStateOf(TextFieldValue("")) }
-    // 已送出的 IME 文字前綴：onValueChange 只送增量，不每字清空
-    // TextField（清空重設在 Desktop 有 race，首字會重複送出，
-    // AppDemo Xvfb smoke 實測 echo-hello 變 eecho-hello）。
-    var imeCommitted by remember { mutableStateOf("") }
+    // sentinel 前綴：iOS 軟體鍵盤在空欄位按退格不觸發 onValueChange，
+    // 保持一個 sentinel 字元，退格刪掉它時才知道要送 DEL。
+    var imeValue by remember { mutableStateOf(TextFieldValue(IME_SENTINEL)) }
+    // 已送出的 IME 文字前綴（含 sentinel）：onValueChange 只送增量，
+    // 不每字清空 TextField（清空重設在 Desktop 有 race，首字會重複
+    // 送出，AppDemo Xvfb smoke 實測 echo-hello 變 eecho-hello）。
+    var imeCommitted by remember { mutableStateOf(IME_SENTINEL) }
     var cursorBlinkOn by remember { mutableStateOf(true) }
     val clipboard = LocalClipboardManager.current
     val textMeasurer = rememberTextMeasurer()
@@ -297,7 +294,11 @@ actual fun Terminal(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(keyboardEnabled) {
-                    detectTapGestures {
+                    detectTapGestures(
+                        onDoubleTap = {
+                            if (enableDoubleTapPaste && keyboardEnabled) paste()
+                        },
+                    ) {
                         if (keyboardEnabled) {
                             runCatching { focusRequester.requestFocus() }
                         }
@@ -446,19 +447,31 @@ actual fun Terminal(
                         imeValue = newValue
                     } else {
                         val text = newValue.text
-                        val delta = if (text.startsWith(imeCommitted)) {
-                            text.substring(imeCommitted.length)
+                        if (text.startsWith(imeCommitted)) {
+                            val delta = text.substring(imeCommitted.length)
+                            imeCommitted = text
+                            imeValue = newValue
+                            if (delta.isNotEmpty()) {
+                                // iOS Return 在欄位裡是 '\n'，終端機要 CR。
+                                sendInput(
+                                    delta.replace('\n', '\r').encodeToByteArray()
+                                )
+                            }
+                            if (text.length > 1024) {
+                                imeCommitted = IME_SENTINEL
+                                imeValue = TextFieldValue(IME_SENTINEL)
+                            }
                         } else {
-                            text
-                        }
-                        imeCommitted = text
-                        imeValue = newValue
-                        if (delta.isNotEmpty()) {
-                            sendInput(delta.encodeToByteArray())
-                        }
-                        if (text.length > 1024) {
-                            imeCommitted = ""
-                            imeValue = TextFieldValue("")
+                            // 文字變短/前綴被刪：iOS 軟體鍵盤退格（Desktop
+                            // 實體 Backspace 走 onPreviewKeyEvent 先攔，
+                            // 不進這裡）。刪幾字送幾個 DEL，重設 sentinel。
+                            val deleted = (imeCommitted.length - text.length)
+                                .coerceAtLeast(1)
+                            val delByte: Byte =
+                                if (delKeyMode == DelKeyMode.Backspace) 0x08 else 0x7F
+                            sendInput(ByteArray(deleted) { delByte })
+                            imeCommitted = IME_SENTINEL
+                            imeValue = TextFieldValue(IME_SENTINEL)
                         }
                     }
                 },
@@ -504,6 +517,11 @@ actual fun Terminal(
                         sendInput(bytes)
                         true
                     },
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                    capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.None,
+                    autoCorrectEnabled = false,
+                    keyboardType = androidx.compose.ui.text.input.KeyboardType.Ascii,
+                ),
                 textStyle = TextStyle(color = Color.Transparent, fontSize = initialFontSize),
                 cursorBrush = SolidColor(Color.Transparent),
                 singleLine = true,
@@ -516,3 +534,6 @@ private fun sameStyle(a: TermCell, b: TermCell): Boolean =
     a.fg == b.fg && a.bg == b.bg && a.bold == b.bold && a.dim == b.dim &&
         a.italic == b.italic && a.underline == b.underline &&
         a.strike == b.strike && a.inverse == b.inverse && a.hidden == b.hidden
+
+/** IME sentinel 前綴（見 LibvtermTerminal 檔頭 iOS 軟體鍵盤說明）。 */
+private const val IME_SENTINEL = " "

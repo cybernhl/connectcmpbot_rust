@@ -14,12 +14,14 @@ import androidx.compose.ui.unit.sp
  * 因此本層以 expect/actual 切分：
  * - Android：actual 接真 termlib（TerminalEmulatorFactory + Compose Terminal）。
  * - JVM/Desktop：actual 為 libvterm JNI（0.0.S 主線路線調整，見
- *   jvmMain LibvtermTerminalEmulator 檔頭；0.0.P–0.0.R 的純 Kotlin
- *   VT emulator 保留在 `kotlin-terminal` branch）：ANSI 顏色/
- *   cursor/alt screen/scrollback/resize 由 libvterm 處理（與
+ *   libvtermMain LibvtermTerminalEmulator 檔頭；0.0.P–0.0.R 的純
+ *   Kotlin VT emulator 保留在 `kotlin-terminal` branch）：ANSI
+ *   顏色/cursor/alt screen/scrollback/resize 由 libvterm 處理（與
  *   Android 同一 emulator 行為），Canvas 渲染，IME 文字與控制鍵
  *   分工。selection/inline image 等未接項標明於 emulator 檔頭。
- * - iOS：target 尚未開啟，開 target 時需補 actual（cinterop 路線評估）。
+ * - iOS（0.0.V）：actual 為 libvterm staticlib cinterop（cb_term
+ *   C ABI，邏輯對齊 Terminal.cpp），emulator/渲染與 Desktop 共用
+ *   libvtermMain，不用純 Kotlin emulator。
  */
 
 /** 對齊真 termlib 的 DelKeyMode（sealed class 的 Delete/Backspace）。 */
@@ -50,7 +52,8 @@ class DefaultModifierManager : ModifierManager {
 
 /**
  * Terminal emulator 抽象。Android 實作委派真 termlib（libvterm）；
- * JVM 實作同為 libvterm，經 JNI（五 target native 進 JVM jar）。
+ * JVM 實作同為 libvterm 經 JNI（五 target native 進 JVM jar），
+ * iOS 同為 libvterm 經 cinterop staticlib。
  */
 interface TerminalEmulator {
     val rows: Int
@@ -89,7 +92,7 @@ object TerminalEmulatorFactory {
     )
 }
 
-/** Compose Terminal 元件。Android 為真 termlib 元件；JVM 為 Canvas 真終端機渲染。 */
+/** Compose Terminal 元件。Android 為真 termlib 元件；JVM/iOS 為 Canvas 真終端機渲染（共用）。 */
 @Composable
 expect fun Terminal(
     terminalEmulator: TerminalEmulator,

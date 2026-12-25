@@ -196,3 +196,32 @@ internal class TerminalNative(callbacks: TerminalCallbacks) {
         }
     }
 }
+
+/** JNI 版 [LibvtermNative]（Desktop）。 */
+internal class JniLibvtermNative(callbacks: TerminalCallbacks) : LibvtermNative {
+    private val native = TerminalNative(callbacks)
+
+    override fun writeInput(data: ByteArray, offset: Int, length: Int): Int =
+        native.writeInput(data, offset, length)
+
+    override fun resize(rows: Int, cols: Int): Int = native.resize(rows, cols)
+
+    override fun getCell(row: Int, col: Int, run: CellRun): Int =
+        native.getCell(row, col, run)
+
+    override fun getModes(): Int = native.getModes()
+
+    override fun setPaletteColors(colors: IntArray, count: Int): Int =
+        native.setPaletteColors(colors, count)
+
+    override fun setDefaultColors(foreground: Int, background: Int): Int =
+        native.setDefaultColors(foreground, background)
+
+    override fun setBoldHighbright(enabled: Boolean): Int =
+        native.setBoldHighbright(enabled)
+
+    override fun close() = native.close()
+}
+
+internal actual fun createLibvtermNative(callbacks: TerminalCallbacks): LibvtermNative =
+    JniLibvtermNative(callbacks)
