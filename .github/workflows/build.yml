@@ -87,10 +87,11 @@ jobs:
           for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log && break; sleep 1; done
           cat /tmp/smoke-server.log
           set +e
-          RUSSH_SMOKE_PORT=2222 RUSSH_SMOKE_PORT2=2223 ./gradlew :shared-communication:assemble :shared:assemble :shared-communication:jvmTest :shared:jvmTest -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 -PcbTermNativeCross=zigbuild -PcbTermNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain --stacktrace 2>&1 | tee /tmp/build.log
+          RUSSH_SMOKE_PORT=2222 RUSSH_SMOKE_PORT2=2223 ./gradlew :shared-communication:assemble :shared:assemble :shared-communication:cleanJvmTest :shared:cleanJvmTest :shared-communication:jvmTest :shared:jvmTest -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 -PcbTermNativeCross=zigbuild -PcbTermNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain --stacktrace 2>&1 | tee /tmp/build.log
           RC=${PIPESTATUS[0]}
           set -e
           echo "::notice::gradle rc=$RC"
+          echo "::notice::markers termlib=$(grep -c DESKTOP-TERMLIB-TEST-OK /tmp/build.log) connect=$(grep -c DESKTOP-CONNECT-TEST-OK /tmp/build.log) knownhosts=$(grep -c DESKTOP-KNOWN-HOSTS-OK /tmp/build.log) hostkey=$(grep -c HOSTKEY-VERIFIER-DEBUG-OK /tmp/build.log) skip=$(grep -c DESKTOP-CONNECT-SKIP /tmp/build.log)"
           grep -E "(RUSSH|CBSSH)-SMOKE-[A-Z-]+-OK|DESKTOP-[A-Z-]+-OK|HOSTKEY-VERIFIER-[A-Z-]+-OK|CBSSH-SMOKE-INFO|SMOKE-DEBUG|russh-ffi:|FAILED|tests completed" /tmp/build.log | head -40 | while IFS= read -r line; do echo "::notice::$line"; done
           if [ $RC -eq 0 ]; then grep -q "CBSSH-SMOKE-JUMP-OK" /tmp/build.log || { echo "::error::cbssh jump smoke 未執行（缺 JUMP-OK）"; exit 1; }; fi
           if [ $RC -eq 0 ]; then grep -q "DESKTOP-TERMLIB-TEST-OK" /tmp/build.log || { echo "::error::Desktop termlib JVM 測試未執行（缺 DESKTOP-TERMLIB-TEST-OK）"; exit 1; }; fi
