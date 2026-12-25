@@ -196,7 +196,8 @@ sealed interface BridgeConnectionState {
  * 認證 prompt 請求。SSH callbacks（host key / password /
  * keyboard-interactive）以 suspend 方式等 UI 回應：
  * ConsoleScreen 觀察 [PromptManager.promptState] 跳對話框，
- * 使用者回應後呼叫 [PromptManager.respond]。
+ * 使用者回應後呼叫 respondHostKey/respondPassword/
+ * respondKeyboardInteractive 完成 Deferred，引擎繼續 handshake。
  * 0.0.T 前這裡是 placeholder，callbacks 根本沒接 UI，
  * host key 一律被拒、密碼一律 null，永遠連不上。
  */
@@ -231,8 +232,13 @@ class PromptManager {
 
     private var pending: CompletableDeferred<Any?>? = null
 
-    /** 送出 prompt 並等 UI 回應；回傳 null 表示使用者取消/拒絕。 */
-    suspend fun request(prompt: PromptRequest): Any? {
+    /**
+     * 送出 prompt 並掛起等 UI 回應（CompletableDeferred）；
+     * 回傳 null 表示使用者取消/拒絕。SSH callbacks 經此
+     * 把 PromptRequest 轉發 UI，UI 回應後 Deferred 完成、
+     * 引擎繼續 handshake。
+     */
+    suspend fun requestPrompt(prompt: PromptRequest): Any? {
         val deferred = CompletableDeferred<Any?>()
         pending = deferred
         _promptState.value = prompt
@@ -252,12 +258,12 @@ class PromptManager {
         algorithm: String,
         fingerprintSha256: String,
         keyChanged: Boolean = false,
-    ): Boolean = request(
+    ): Boolean = requestPrompt(
         PromptRequest.HostKey(hostname, port, algorithm, fingerprintSha256, keyChanged)
     ) as? Boolean ?: false
 
     suspend fun requestPassword(hostname: String, username: String): String? =
-        request(PromptRequest.Password(hostname, username)) as? String
+        requestPrompt(PromptRequest.Password(hostname, username)) as? String
 
     suspend fun requestKeyboardInteractive(
         hostname: String,
@@ -266,7 +272,7 @@ class PromptManager {
         prompts: List<PromptRequest.PromptField>,
     ): List<String>? {
         @Suppress("UNCHECKED_CAST")
-        return request(
+        return requestPrompt(
             PromptRequest.KeyboardInteractive(hostname, name, instruction, prompts)
         ) as? List<String>
     }
@@ -277,7 +283,18 @@ class PromptManager {
         _promptState.value = null
     }
 
-    fun respond(response: Any?) {
-        pending?.complete(response)
+    /** UI 回應 host key 確認（Yes=true / No=false）。 */
+    fun respondHostKey(accepted: Boolean) {
+        pending?.complete(accepted)
+    }
+
+    /** UI 回應密碼（Cancel=null）。 */
+    fun respondPassword(password: String?) {
+        pending?.complete(password)
+    }
+
+    /** UI 回應 keyboard-interactive 各欄位（Cancel=null）。 */
+    fun respondKeyboardInteractive(answers: List<String>?) {
+        pending?.complete(answers)
     }
 }

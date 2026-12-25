@@ -84,11 +84,11 @@ class DesktopConnectionPathTest {
                         lastHostKeyPrompt = prompt
                         hostKeyPromptCount?.incrementAndGet()
                     }
-                    bridge.promptManager.respond(true)
+                    bridge.promptManager.respondHostKey(true)
                 }
-                is PromptRequest.Password -> bridge.promptManager.respond(password)
+                is PromptRequest.Password -> bridge.promptManager.respondPassword(password)
                 is PromptRequest.KeyboardInteractive ->
-                    bridge.promptManager.respond(prompt.prompts.map { password ?: "" })
+                    bridge.promptManager.respondKeyboardInteractive(prompt.prompts.map { password ?: "" })
                 null -> delay(50)
             }
             if (bridge.connectionState.value is BridgeConnectionState.Connected ||

@@ -200,7 +200,7 @@ private fun PromptDialog(bridge: TerminalBridge) {
     when (current) {
         is PromptRequest.HostKey -> {
             AlertDialog(
-                onDismissRequest = { bridge.promptManager.respond(false) },
+                onDismissRequest = { bridge.promptManager.respondHostKey(false) },
                 title = {
                     Text(if (current.keyChanged) "WARNING: host key changed" else "Verify host key")
                 },
@@ -219,13 +219,13 @@ private fun PromptDialog(bridge: TerminalBridge) {
                     )
                 },
                 confirmButton = {
-                    TextButton(onClick = { bridge.promptManager.respond(true) }) {
-                        Text("Continue")
+                    TextButton(onClick = { bridge.promptManager.respondHostKey(true) }) {
+                        Text("Yes")
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = { bridge.promptManager.respond(false) }) {
-                        Text("Cancel")
+                    TextButton(onClick = { bridge.promptManager.respondHostKey(false) }) {
+                        Text("No")
                     }
                 },
             )
@@ -233,7 +233,7 @@ private fun PromptDialog(bridge: TerminalBridge) {
         is PromptRequest.Password -> {
             var password by remember(current) { mutableStateOf("") }
             AlertDialog(
-                onDismissRequest = { bridge.promptManager.respond(null) },
+                onDismissRequest = { bridge.promptManager.cancelPrompt() },
                 title = { Text("Password required") },
                 text = {
                     Column {
@@ -250,12 +250,12 @@ private fun PromptDialog(bridge: TerminalBridge) {
                     }
                 },
                 confirmButton = {
-                    TextButton(onClick = { bridge.promptManager.respond(password) }) {
+                    TextButton(onClick = { bridge.promptManager.respondPassword(password) }) {
                         Text("Connect")
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = { bridge.promptManager.respond(null) }) {
+                    TextButton(onClick = { bridge.promptManager.cancelPrompt() }) {
                         Text("Cancel")
                     }
                 },
@@ -266,7 +266,7 @@ private fun PromptDialog(bridge: TerminalBridge) {
                 mutableStateOf(current.prompts.map { "" })
             }
             AlertDialog(
-                onDismissRequest = { bridge.promptManager.respond(null) },
+                onDismissRequest = { bridge.promptManager.cancelPrompt() },
                 title = { Text(current.name?.takeIf { it.isNotBlank() } ?: "Authentication") },
                 text = {
                     Column {
@@ -293,12 +293,12 @@ private fun PromptDialog(bridge: TerminalBridge) {
                     }
                 },
                 confirmButton = {
-                    TextButton(onClick = { bridge.promptManager.respond(answers) }) {
+                    TextButton(onClick = { bridge.promptManager.respondKeyboardInteractive(answers) }) {
                         Text("Connect")
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = { bridge.promptManager.respond(null) }) {
+                    TextButton(onClick = { bridge.promptManager.cancelPrompt() }) {
                         Text("Cancel")
                     }
                 },
