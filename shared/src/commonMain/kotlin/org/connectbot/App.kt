@@ -20,6 +20,7 @@ import org.connectbot.ui.screens.console.ConsoleViewModel
 import org.connectbot.ui.theme.ConnectBotTheme
 import org.connectbot.util.InMemorySecurePasswordStorage
 import org.connectbot.util.ThemeMode
+import org.connectbot.transport.RoomKnownHostsStore
 import org.connectbot.transport.Transport
 import org.connectbot.service.TerminalManager
 import org.connectbot.service.LocalTerminalManager
@@ -53,6 +54,12 @@ fun App() {
     remember(passwordStorage) {
         Transport.savedPasswordProvider = { hostId -> passwordStorage.getPassword(hostId) }
         passwordStorage
+    }
+    // known-hosts 記錄（Room known_hosts 表）：首次確認後記錄，
+    // 之後比對，key 變更跳警告。除錯自動通過開關維持預設關。
+    remember(database) {
+        Transport.knownHostsStore = RoomKnownHostsStore(database.knownHostDao())
+        database
     }
     
     // Simulate initial loading

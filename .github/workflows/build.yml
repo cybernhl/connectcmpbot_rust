@@ -96,6 +96,8 @@ jobs:
           if [ $RC -eq 0 ]; then grep -q "DESKTOP-TERMLIB-TEST-OK" /tmp/build.log || { echo "::error::Desktop termlib JVM 測試未執行（缺 DESKTOP-TERMLIB-TEST-OK）"; exit 1; }; fi
           if [ $RC -eq 0 ]; then grep -q "DESKTOP-CONNECT-TEST-OK" /tmp/build.log || { echo "::error::Desktop UI 連線路徑測試未執行（缺 DESKTOP-CONNECT-TEST-OK）"; exit 1; }; fi
           if [ $RC -eq 0 ]; then grep -q "DESKTOP-CONNECT-ERROR-OK" /tmp/build.log || { echo "::error::Desktop 連線錯誤顯示測試未執行（缺 DESKTOP-CONNECT-ERROR-OK）"; exit 1; }; fi
+          if [ $RC -eq 0 ]; then grep -q "DESKTOP-KNOWN-HOSTS-OK" /tmp/build.log || { echo "::error::known-hosts 第二次連線免 prompt 測試未執行（缺 DESKTOP-KNOWN-HOSTS-OK）"; exit 1; }; fi
+          if [ $RC -eq 0 ]; then grep -q "HOSTKEY-VERIFIER-DEBUG-OK" /tmp/build.log || { echo "::error::HostKeyVerifier 單元測試未執行（缺 HOSTKEY-VERIFIER-DEBUG-OK）"; exit 1; }; fi
           exit $RC
 
       # native 產物形態驗證：AAR jniLibs（arm64/x86_64）+ JVM jar 資源。

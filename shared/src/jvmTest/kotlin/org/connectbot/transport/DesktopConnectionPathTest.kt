@@ -41,6 +41,8 @@ class DesktopConnectionPathTest {
     fun tearDown() {
         Transport.sshEngine = SshEngine.RUSSH
         Transport.savedPasswordProvider = null
+        Transport.knownHostsStore = null
+        Transport.debugAutoAcceptHostKey = false
     }
 
     @Test
@@ -48,6 +50,10 @@ class DesktopConnectionPathTest {
         assertEquals(
             SshEngine.RUSSH, Transport.sshEngine,
             "Desktop 開箱預設引擎必須是真引擎，不能是 FAKE",
+        )
+        assertEquals(
+            false, Transport.debugAutoAcceptHostKey,
+            "除錯 host key 自動通過開關預設必須關",
         )
         println("DESKTOP-CONNECT-DEFAULT-ENGINE-OK")
     }
@@ -64,10 +70,17 @@ class DesktopConnectionPathTest {
     }
 
     /** 模擬 UI 對話框：host key 接受、password 回 smoke-pass。 */
-    private suspend fun answerPrompts(bridge: TerminalBridge, password: String?) {
+    private suspend fun answerPrompts(
+        bridge: TerminalBridge,
+        password: String?,
+        hostKeyPromptCount: java.util.concurrent.atomic.AtomicInteger? = null,
+    ) {
         while (true) {
             when (val prompt = bridge.promptManager.promptState.value) {
-                is PromptRequest.HostKey -> bridge.promptManager.respond(true)
+                is PromptRequest.HostKey -> {
+                    hostKeyPromptCount?.incrementAndGet()
+                    bridge.promptManager.respond(true)
+                }
                 is PromptRequest.Password -> bridge.promptManager.respond(password)
                 is PromptRequest.KeyboardInteractive ->
                     bridge.promptManager.respond(prompt.prompts.map { password ?: "" })
@@ -84,60 +97,6 @@ class DesktopConnectionPathTest {
         }
     }
 
-    private suspend fun awaitBridge(manager: TerminalManager): TerminalBridge =
-        withTimeout(15_000) {
-            while (true) {
-                manager.bridgesFlow.value.firstOrNull()?.let { return@withTimeout it }
-                delay(50)
-            }
-            @Suppress("UNREACHABLE_CODE")
-            error("unreachable")
-        }
-
-    @Test
-    fun desktopUiPathConnectsWithPromptPassword() = runBlocking {
-        if (port == null) {
-            println("DESKTOP-CONNECT-SKIP: RUSSH_SMOKE_PORT not set")
-            return@runBlocking
-        }
-        // 不設 saved password：必須走 password prompt 路徑。
-        Transport.savedPasswordProvider = { null }
-        val host = Host(
-            id = 1L, nickname = "smoke", protocol = "ssh",
-            username = "demo", hostname = "127.0.0.1", port = port!!,
-        )
-        val manager = TerminalManager(FakeHostRepository(host))
-        manager.openConnectionForHostId(host.id)
-        val bridge = awaitBridge(manager)
-        val prompts = async { answerPrompts(bridge, "smoke-pass") }
-
-        withTimeout(30_000) {
-            while (bridge.connectionState.value !is BridgeConnectionState.Connected) {
-                assertTrue(
-                    bridge.connectionError.value == null,
-                    "connect failed: ${bridge.connectionError.value}",
-                )
-                delay(50)
-            }
-        }
-        assertTrue(bridge.isSessionOpen, "session should be open")
-
-        // 鍵盤輸入經 bridge → transport → server echo 回來。
-        bridge.terminalEmulator.sendKeyboardInput("hello\n".encodeToByteArray())
-        withTimeout(15_000) {
-            while (!bridge.recentOutput.value.contains("SMOKE-ECHO:hello")) {
-                delay(50)
-            }
-        }
-        assertTrue(
-            bridge.recentOutput.value.contains("SMOKE-OK"),
-            "banner missing: ${bridge.recentOutput.value}",
-        )
-        prompts.cancel()
-        bridge.closeTransport()
-        println("DESKTOP-CONNECT-TEST-OK engine=${Transport.sshEngine}")
-    }
-
     @Test
     fun desktopUiPathWrongPasswordShowsError() = runBlocking {
         if (port == null) {
@@ -149,9 +108,9 @@ class DesktopConnectionPathTest {
             id = 2L, nickname = "smoke-bad", protocol = "ssh",
             username = "demo", hostname = "127.0.0.1", port = port!!,
         )
+        Transport.knownHostsStore = InMemoryKnownHostsStore()
         val manager = TerminalManager(FakeHostRepository(host))
-        manager.openConnectionForHostId(host.id)
-        val bridge = awaitBridge(manager)
+        val bridge = assertNotNull(manager.openConnectionForHostId(host.id))
         val prompts = async { answerPrompts(bridge, "wrong-pass") }
 
         // 錯誤必須浮出來（connectionError），不是空白終端機假裝連線中。

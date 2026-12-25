@@ -56,6 +56,20 @@ sealed class Transport {
          */
         var savedPasswordProvider: ((Long) -> String?)? = null
 
+        /**
+         * known-hosts 記錄（App 注入 Room 版）。首次連線 prompt
+         * 確認 fingerprint 後記錄，之後相同 key 不再跳 prompt、
+         * key 變更跳警告 prompt。null 時每次都 prompt。
+         */
+        var knownHostsStore: KnownHostsStore? = null
+
+        /**
+         * 除錯用 host key 自動通過開關，預設關。開啟時印
+         * fingerprint 並直接通過、不寫 known-hosts。正式使用
+         * 不要開啟——那等於關閉 MITM 防護。
+         */
+        var debugAutoAcceptHostKey: Boolean = false
+
         /** 目前引擎支援的 SSH 功能集合（UI 灰選項用）。 */
         val sshCapabilities: Set<SshCapability>
             get() = SshEngineCapabilities.of(sshEngine)

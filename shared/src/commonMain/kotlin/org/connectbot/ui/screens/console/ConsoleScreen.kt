@@ -201,11 +201,19 @@ private fun PromptDialog(bridge: TerminalBridge) {
         is PromptRequest.HostKey -> {
             AlertDialog(
                 onDismissRequest = { bridge.promptManager.respond(false) },
-                title = { Text("Verify host key") },
+                title = {
+                    Text(if (current.keyChanged) "WARNING: host key changed" else "Verify host key")
+                },
                 text = {
                     Text(
-                        "The authenticity of host ${current.hostname}:${current.port} " +
-                            "can't be established.\n\n" +
+                        (if (current.keyChanged) {
+                            "The host key for ${current.hostname}:${current.port} " +
+                                "differs from the recorded known-hosts entry. " +
+                                "This could be a man-in-the-middle attack or a reinstalled server.\n\n"
+                        } else {
+                            "The authenticity of host ${current.hostname}:${current.port} " +
+                                "can't be established.\n\n"
+                        }) +
                             "${current.algorithm} key fingerprint:\n" +
                             current.fingerprintSha256 + "\n\nContinue connecting?"
                     )

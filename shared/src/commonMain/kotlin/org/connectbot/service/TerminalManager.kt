@@ -24,33 +24,33 @@ class TerminalManager(
     private val _hostStatusChanged = MutableStateFlow(0)
     val hostStatusChangedFlow: StateFlow<Int> = _hostStatusChanged.asStateFlow()
 
-    fun openConnectionForHostId(hostId: Long): TerminalBridge? {
-        val existingBridge = _bridges.value.find { it.host.id == hostId }
-        if (existingBridge != null) return existingBridge
+    /**
+     * 開啟（或取得既有）連線 bridge。suspend：協程內完成
+     * host 查詢、bridge 創建、Transport 綁定、加入 _bridges，
+     * 之後才啟動連線並回傳 bridge；回傳 null 只表示 host
+     * 不存在。0.0.U 前是同步函式內 scope.launch 異步建 bridge
+     * 並永遠回傳 null，ConsoleViewModel 立刻判定失敗、
+     * isLoading=false 中止（競態，使用者清單第 1 項）。
+     */
+    suspend fun openConnectionForHostId(hostId: Long): TerminalBridge? {
+        _bridges.value.find { it.host.id == hostId }?.let { return it }
 
-        scope.launch {
-            val host = hostRepository.getHostById(hostId) ?: return@launch
-            
-            var bridge: TerminalBridge? = null
-            val transport = org.connectbot.transport.Transport.fromProtocol(host.protocol)?.createInstance()
-            
-            bridge = TerminalBridge(host) { data ->
-                transport?.write(data)
-            }
-
-            if (transport != null) {
-                transport.host = host
-                bridge.setTransport(transport)
-            }
-            
-            _bridges.value += bridge
-            notifyBridgeStateChanged()
-            
-            bridge.startConnection()
-            notifyBridgeStateChanged()
+        val host = hostRepository.getHostById(hostId) ?: return null
+        val transport =
+            org.connectbot.transport.Transport.fromProtocol(host.protocol)?.createInstance()
+        val bridge = TerminalBridge(host) { data ->
+            transport?.write(data)
         }
-        
-        return null
+        if (transport != null) {
+            transport.host = host
+            transport.manager = this
+            bridge.setTransport(transport)
+        }
+        _bridges.value += bridge
+        notifyBridgeStateChanged()
+        bridge.startConnection()
+        notifyBridgeStateChanged()
+        return bridge
     }
 
     fun requestReconnect(bridge: TerminalBridge) {
@@ -60,7 +60,7 @@ class TerminalManager(
         bridge.dispatchDisconnect(DisconnectReason.USER_REQUESTED)
         _bridges.value = _bridges.value - bridge
         notifyBridgeStateChanged()
-        openConnectionForHostId(bridge.host.id)
+        scope.launch { openConnectionForHostId(bridge.host.id) }
     }
 
     fun playBeep() {

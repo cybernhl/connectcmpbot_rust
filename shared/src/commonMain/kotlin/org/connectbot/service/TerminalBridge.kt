@@ -206,6 +206,8 @@ sealed interface PromptRequest {
         val port: Int,
         val algorithm: String,
         val fingerprintSha256: String,
+        /** true = 與 known-hosts 已記錄 key 不同（疑似 MITM/換機）。 */
+        val keyChanged: Boolean = false,
     ) : PromptRequest
 
     data class Password(
@@ -249,8 +251,9 @@ class PromptManager {
         port: Int,
         algorithm: String,
         fingerprintSha256: String,
+        keyChanged: Boolean = false,
     ): Boolean = request(
-        PromptRequest.HostKey(hostname, port, algorithm, fingerprintSha256)
+        PromptRequest.HostKey(hostname, port, algorithm, fingerprintSha256, keyChanged)
     ) as? Boolean ?: false
 
     suspend fun requestPassword(hostname: String, username: String): String? =

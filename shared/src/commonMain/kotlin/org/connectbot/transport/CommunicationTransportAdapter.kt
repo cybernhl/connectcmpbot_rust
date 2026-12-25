@@ -121,13 +121,22 @@ internal class CommunicationTransportAdapter(
             port: Int,
             key: HostKeyInfo,
         ): Boolean {
-            val promptManager = bridge?.promptManager ?: return false
-            return promptManager.requestHostKey(
-                hostname = hostname,
-                port = port,
-                algorithm = key.algorithm,
-                fingerprintSha256 = key.fingerprintSha256,
+            // known-hosts 比對 + 首次/變更 prompt；除錯自動通過
+            // 開關預設關（Transport.debugAutoAcceptHostKey）。
+            val verifier = HostKeyVerifier(
+                store = Transport.knownHostsStore,
+                debugAutoAccept = { Transport.debugAutoAcceptHostKey },
             )
+            return verifier.verify(host.id, hostname, port, key) { keyChanged ->
+                val promptManager = bridge?.promptManager ?: return@verify false
+                promptManager.requestHostKey(
+                    hostname = hostname,
+                    port = port,
+                    algorithm = key.algorithm,
+                    fingerprintSha256 = key.fingerprintSha256,
+                    keyChanged = keyChanged,
+                )
+            }
         }
 
         override suspend fun onPasswordNeeded(hostname: String, username: String): String? {

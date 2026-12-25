@@ -130,13 +130,19 @@ class ConsoleViewModel(
 
             if (existingBridge == null) {
                 if (hostId >= 0L) {
+                    // suspend：等 bridge 真的建好加入清單才回傳，
+                    // null 只表示 host 不存在，不再競態誤判失敗。
                     val bridge = terminalManager?.openConnectionForHostId(hostId)
                     if (bridge == null) {
                         _uiState.update {
                             it.copy(
                                 isLoading = false,
-                                error = "Failed to open connection",
+                                error = "Host not found: $hostId",
                             )
+                        }
+                    } else {
+                        _uiState.update {
+                            it.copy(isLoading = false, error = null)
                         }
                     }
                 } else {
