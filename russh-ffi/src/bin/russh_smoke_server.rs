@@ -289,15 +289,14 @@ async fn main() {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(2222);
-    let config = russh::server::Config {
-        auth_rejection_time: std::time::Duration::from_millis(100),
-        auth_rejection_time_initial: Some(std::time::Duration::from_millis(0)),
-        keys: vec![
-            russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
-                .expect("host key"),
-        ],
-        ..Default::default()
-    };
+    // russh 0.67 起 Config 為 non-exhaustive，不可用 struct expression。
+    let mut config = russh::server::Config::default();
+    config.auth_rejection_time = std::time::Duration::from_millis(100);
+    config.auth_rejection_time_initial = Some(std::time::Duration::from_millis(0));
+    config.keys = vec![
+        russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+            .expect("host key"),
+    ];
     let socket = TcpListener::bind(("0.0.0.0", port)).await.expect("bind");
     println!("SMOKE-SERVER-LISTENING {port}");
     let mut server = SmokeServer::default();
