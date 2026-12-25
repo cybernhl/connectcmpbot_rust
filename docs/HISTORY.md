@@ -80,7 +80,7 @@ byte stream），再擴充 SSH 可插拔介面，把 cbssh 也納入 capability
 | 0.0.L | SSH 可插拔介面（SshTransport / 30 項 capability / UnsupportedSshFeature / SshCallbacks）+ russh JNI 引擎（password、publickey 外部簽名、keyboard-interactive、PTY shell、resize） | CI smoke 真連線通過，JitPack 產物實下載驗證，AppDemo 升版 CI 綠 |
 | 0.0.M | **燒版勿 depend**：JitPack 無 sudo/apt，native 建置失敗 | — |
 | 0.0.N | JVM jar 三平台 native（windows dll、linux x86_64/aarch64 so、macos x86_64/aarch64 dylib 五 target）；CI artifact 上傳與 jar 內容/JNI symbol 驗證；cross 產物在真 Windows/macOS runner 跑 russh smoke | CI 綠、JitPack 產物實下載含五 native、AppDemo 升版 CI 綠 |
-| 0.0.O | CbsshTransport（sshlib 0.6.15 純 JVM jar，Android/Desktop 共用）：jump chain、SOCKS5 dynamic、local/remote forwarding、exec/subsystem/env、多 channel、agent forwarding、crypto preset、演算法順序、IP version、compression/keepalive/rekey、cert/sk- 簽名外包、hostkeys 學習；X11/signal/proxy 明確拋不支援。CI 加 cbssh JVM smoke（擴充 smoke server）、Android emulator（KVM，API 35 x86_64）instrumented 驗證 cbssh/russh/termlib；AppDemo 加 Xvfb Desktop 啟動 smoke + 截圖 artifact | 見 PLAN 狀態行（CI/JitPack/AppDemo 證據） |
+| 0.0.O | CbsshTransport（sshlib 0.6.15 純 JVM jar，Android/Desktop 共用）：jump chain、SOCKS5 dynamic、local/remote forwarding、exec/subsystem/env、多 channel、agent forwarding、crypto preset、演算法順序、IP version、compression/keepalive/rekey、cert/sk- 簽名外包、hostkeys 學習；X11/signal/proxy 明確拋不支援。CI 加 cbssh JVM smoke（擴充 smoke server）、Android emulator（KVM，API 35 x86_64）instrumented 驗證 cbssh/russh/termlib；AppDemo 加 Xvfb Desktop 啟動 smoke + 截圖 artifact | CI run 84：build（cbssh 八測全 OK）+ android-emulator + Windows smoke-cross 成功；macOS smoke-cross 因 runner capacity 未取得被取消（annotation 明載），重跑確認中；JitPack/AppDemo 證據待補 |
 
 過程紀要：
 
