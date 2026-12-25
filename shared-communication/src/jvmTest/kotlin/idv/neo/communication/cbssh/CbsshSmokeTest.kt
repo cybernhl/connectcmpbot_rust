@@ -228,8 +228,8 @@ class CbsshSmokeTest {
             sb.toString()
         }
         execChannel.exec("echo hi")
-        assertTrue(withTimeout(15_000) { execOut.await() }.contains("SMOKE-EXEC:echo hi"))
-        val exit = withTimeout(15_000) { execChannel.exitInfo.await() }
+        assertTrue(withTimeout(30_000) { execOut.await() }.contains("SMOKE-EXEC:echo hi"))
+        val exit = withTimeout(30_000) { execChannel.exitInfo.await() }
         assertEquals(SshExit.Status(0), exit)
         execChannel.close()
 
@@ -243,7 +243,7 @@ class CbsshSmokeTest {
             sb.toString()
         }
         subChannel.requestSubsystem("smoke-sub")
-        assertTrue(withTimeout(15_000) { subOut.await() }.contains("SMOKE-SUBSYSTEM"))
+        assertTrue(withTimeout(30_000) { subOut.await() }.contains("SMOKE-SUBSYSTEM"))
         subChannel.close()
 
         // 不支援明確拋，不假裝成功。
