@@ -1,5 +1,7 @@
 package idv.neo.communication.russh
 
+import kotlinx.coroutines.CoroutineDispatcher
+
 /**
  * russh-ffi 平台橋接：JVM/Android 經 JNI（RusshNative）、iOS 經
  * Kotlin/Native cinterop 接 Rust staticlib C ABI（cb_russh_*，
@@ -77,3 +79,9 @@ internal interface RusshNativeCallbacks {
         echo: BooleanArray,
     ): Array<String>?
 }
+
+/**
+ * 阻塞式 native connect 用的 dispatcher：JVM/Android 為 Dispatchers.IO，
+ * iOS 無 IO（Native 上為 internal），用 Dispatchers.Default。
+ */
+internal expect val russhIoDispatcher: CoroutineDispatcher

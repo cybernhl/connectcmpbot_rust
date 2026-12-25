@@ -104,7 +104,7 @@ class RusshTransport(
         try {
             val base = config.base
             val nativeCallbacks = BridgeCallbacks(callbacks)
-            val h = withContext(Dispatchers.IO) {
+            val h = withContext(russhIoDispatcher) {
                 nativeBridge.connect(
                     host = base.hostname,
                     port = base.port,

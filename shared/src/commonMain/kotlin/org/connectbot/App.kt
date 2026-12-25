@@ -25,7 +25,7 @@ import org.connectbot.transport.Transport
 import org.connectbot.service.TerminalManager
 import org.connectbot.service.LocalTerminalManager
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.Dispatchers
+import org.connectbot.util.platformIoDispatcher
 import androidx.room.RoomDatabase
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 
@@ -37,7 +37,7 @@ fun App() {
     val database = remember {
         getDatabaseBuilder()
             .setDriver(BundledSQLiteDriver())
-            .setQueryCoroutineContext(Dispatchers.IO)
+            .setQueryCoroutineContext(platformIoDispatcher)
             .build()
     }
     

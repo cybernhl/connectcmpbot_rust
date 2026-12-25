@@ -111,3 +111,6 @@ internal actual fun createRusshNativeBridge(): RusshNativeBridge = JniRusshNativ
 
 internal actual fun <T> runBlockingBridge(block: suspend () -> T): T =
     kotlinx.coroutines.runBlocking { block() }
+
+internal actual val russhIoDispatcher: kotlinx.coroutines.CoroutineDispatcher =
+    kotlinx.coroutines.Dispatchers.IO
