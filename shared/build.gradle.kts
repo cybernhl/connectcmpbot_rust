@@ -94,7 +94,7 @@ kotlin {
             implementation(libs.kotlin.test)
         }
 
-        androidDeviceTest.dependencies {
+        getByName("androidDeviceTest").dependencies {
             implementation(libs.androidx.test.runner)
             implementation(libs.junit)
         }
