@@ -117,6 +117,13 @@ vendored libvterm 同一份原始碼；不用純 Kotlin emulator）。
   createTerminalEmulator/Terminal、getDatabaseBuilder、
   ConnectBotTheme、IME sentinel 退格/雙擊貼上），Compose UI 接
   AppDemo iosApp 殼（bundle id `org.connectbot.app`）。
+  CI 注意：Compose 1.11 ui-uikit 需 Xcode 26 iOS SDK
+  （UIViewLayoutRegion/UIUtilities，Xcode 16.4 連結失敗實證）；
+  iOS job 用 macos-15 並選 runner 上最新 Xcode。
+  參考 fork（2026-12-25 使用者 sync）：termlib 最新 release 0.4.0
+  （Android library、無 KMP/iOS，與現用相同）、cbssh 最新
+  release 0.6.15（與現用相同、純 JVM）、russh 已到 v0.67.1，
+  本批升 rev（Config 改 non-exhaustive 已適配）。
 - russh 整合進 `shared-communication`：JVM/Android 經 JNI；iOS 經
   Kotlin/Native cinterop 接 Rust staticlib C ABI（`cb_russh_*`，
   russh-ffi 兩入口共用同一 connect/auth 邏輯與 callback trait，
