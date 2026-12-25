@@ -91,7 +91,9 @@ byte stream），再擴充 SSH 可插拔介面，把 cbssh 也納入 capability
 
 | 0.0.V（燒版勿 depend） | iOS 批：shared + shared-communication 開 iosArm64/iosSimulatorArm64（macOS host 才開）；russh-ffi 露 C ABI（cb_russh_*，JNI/cinterop 共用 callback trait 與 connect/auth 邏輯）Rust staticlib cinterop 接入，RusshTransport 移 commonMain、prompt 流程一致；cbssh iOS 明確拋 UnsupportedSshFeature（CBSSH/IOS）capabilities 空集合；終端機 iOS 用 libvterm staticlib + cb_term C ABI cinterop（Desktop 渲染/emulator 抽 libvtermMain 共用，非純 Kotlin emulator），IME sentinel 退格/雙擊貼上；russh 升使用者 fork v0.67.1（Config non-exhaustive 適配）；termlib fork 最新 0.4.0（Android only）、cbssh fork 最新 0.6.15 皆與現用相同無影響 | CI run 125：build/android-emulator/Windows smoke-cross 綠、ios job（macos-26，Xcode 26）全綠——cb_term host test、simulator test marker IOS-CAPABILITIES-OK/IOS-CBSSH-UNSUPPORTED-OK/IOS-RUSSH-SMOKE-OK（真連 host smoke server echo）/IOS-LIBVTERM-TEST-OK、iosArm64 編譯、Shared framework simulator+device link、macOS publishToMavenLocal iOS klib 四 artifact 驗證 + artifact 上傳；macOS smoke-cross 該 run capacity 取消（前 run 已綠）。JitPack 為 Linux 建置不含 iOS variant，iOS klib 以 macOS CI artifact 為證據，AppDemo iosApp sibling checkout 原始碼建 framework，AppDemo CI run 37 ios-simulator 成功（xcodebuild rc=0、bundle id org.connectbot.app、simulator 安裝啟動截圖 artifact）；同 run desktop-xvfb 鍵盤 smoke 抓到 IME sentinel 游標 bug，0.0.V 因此燒版、0.0.W 修復 |
 
-| 0.0.W | 修 IME sentinel 游標位置：TextFieldValue 預設游標在開頭，打字插在 sentinel 前被誤判刪除送 DEL（AppDemo Xvfb keyboard smoke 抓到，buffer 全控制字元）；游標改 sentinel 之後，版號進 W 重發 | 待 CI/AppDemo 驗證 |
+| 0.0.W（燒版勿 depend） | 修 IME sentinel 游標位置：TextFieldValue 預設游標在開頭，打字插在 sentinel 前被誤判刪除送 DEL（AppDemo Xvfb keyboard smoke 抓到，buffer 全控制字元）；游標改 sentinel 之後，版號進 W 重發；JitPack 建置環境失敗（dlltool/zigbuild 全平台 exit，V 同碼成功）且失敗快取，改 0.0.X 重發 |
+
+| 0.0.X | 同 0.0.W 內容（IME sentinel 游標修復），JitPack 環境失敗燒 W 後重發 | 待 JitPack/AppDemo 驗證 |
 
 過程紀要：
 
