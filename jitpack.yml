@@ -7,6 +7,11 @@
 # russh-ffi native 建置需要 Rust toolchain + Android NDK：
 # before_install 以 rustup 安裝 stable 與 Android targets，
 # NDK 不存在時以 sdkmanager 補裝。
+# 注意 JitPack build image 有兩種（latest / default，隨機落點）：
+# default image 的 sdkmanager 太舊（JDK21 缺 JAXB 直接炸）且 glibc
+# 太舊跑不了 ubuntu-22.04 版 llvm-mingw，0.0.P 因此燒掉。故 NDK
+# 補裝失敗時直下載官方 NDK zip 備援，llvm-mingw 改 ubuntu-20.04
+# 版（兩種 image 都跑得動）。
 jdk:
   - openjdk21
 before_install:
@@ -20,7 +25,14 @@ before_install:
         yes | "$SDKMANAGER" --sdk_root="$SDK" "ndk;27.2.12479018" || true
       fi
     fi
-    ls -d "$SDK"/ndk/* 2>/dev/null || echo "NDK not found under $SDK"
+    if ! ls -d "$SDK"/ndk/* >/dev/null 2>&1; then
+      echo "sdkmanager NDK install failed, downloading NDK zip directly"
+      curl -sL https://dl.google.com/android/repository/android-ndk-r27c-linux.zip -o /tmp/ndk.zip
+      (cd /tmp && (unzip -q ndk.zip || python3 -m zipfile -e ndk.zip /tmp))
+      mkdir -p "$SDK/ndk"
+      mv /tmp/android-ndk-r27c "$SDK/ndk/27.2.12479018"
+    fi
+    ls -d "$SDK"/ndk/*
   # JVM jar 三平台 native：zig + cargo-zigbuild cross macos/linux-aarch64，
   # mingw-w64 cross windows dll（zigbuild dll 不 export JNI symbol）。
   - |
@@ -28,9 +40,9 @@ before_install:
     curl -sL https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.25.1/cargo-zigbuild-x86_64-unknown-linux-gnu.tar.xz | tar -xJ -C /tmp
     ls /tmp/zig-linux-x86_64-0.13.0/zig /tmp/cargo-zigbuild-x86_64-unknown-linux-gnu/cargo-zigbuild
   - |
-    curl -sL https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-msvcrt-ubuntu-22.04-x86_64.tar.xz | tar -xJ -C /tmp
-    /tmp/llvm-mingw-20261215-msvcrt-ubuntu-22.04-x86_64/bin/x86_64-w64-mingw32-gcc --version | head -1
+    curl -sL https://github.com/mstorsjo/llvm-mingw/releases/download/20240619/llvm-mingw-20240619-msvcrt-ubuntu-20.04-x86_64.tar.xz | tar -xJ -C /tmp
+    /tmp/llvm-mingw-20240619-msvcrt-ubuntu-20.04-x86_64/bin/x86_64-w64-mingw32-gcc --version | head -1
           # rustc windows-gnu 傳 -lgcc_eh/-lgcc，llvm-mingw 無此檔（runtime 由 clang 提供）：補空 archive
-          for lib in libgcc.a libgcc_eh.a; do /tmp/llvm-mingw-20261215-msvcrt-ubuntu-22.04-x86_64/bin/llvm-ar rcs /tmp/llvm-mingw-20261215-msvcrt-ubuntu-22.04-x86_64/x86_64-w64-mingw32/lib/$lib; done
+          for lib in libgcc.a libgcc_eh.a; do /tmp/llvm-mingw-20240619-msvcrt-ubuntu-20.04-x86_64/bin/llvm-ar rcs /tmp/llvm-mingw-20240619-msvcrt-ubuntu-20.04-x86_64/x86_64-w64-mingw32/lib/$lib; done
 install:
-  - export PATH="/tmp/llvm-mingw-20261215-msvcrt-ubuntu-22.04-x86_64/bin:/tmp/zig-linux-x86_64-0.13.0:/tmp/cargo-zigbuild-x86_64-unknown-linux-gnu:$HOME/.cargo/bin:$PATH" && ./gradlew :shared-communication:publishToMavenLocal :shared:publishToMavenLocal -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain
+  - export PATH="/tmp/llvm-mingw-20240619-msvcrt-ubuntu-20.04-x86_64/bin:/tmp/zig-linux-x86_64-0.13.0:/tmp/cargo-zigbuild-x86_64-unknown-linux-gnu:$HOME/.cargo/bin:$PATH" && ./gradlew :shared-communication:publishToMavenLocal :shared:publishToMavenLocal -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain
