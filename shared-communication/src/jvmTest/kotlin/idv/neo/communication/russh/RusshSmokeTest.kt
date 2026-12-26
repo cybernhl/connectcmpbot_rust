@@ -551,7 +551,12 @@ class RusshSmokeTest {
                 out.write(byteArrayOf(0x05, 0x01, 0x00))
                 out.flush()
                 val method = ByteArray(2)
-                assertEquals(2, input.read(method))
+                var methodRead = 0
+                while (methodRead < method.size) {
+                    val n = input.read(method, methodRead, method.size - methodRead)
+                    assertTrue(n > 0, "socks method EOF")
+                    methodRead += n
+                }
                 assertEquals(0x00, method[1].toInt(), "socks method")
                 val domain = "localhost".encodeToByteArray()
                 out.write(
@@ -589,7 +594,12 @@ class RusshSmokeTest {
                 out.write(byteArrayOf(0x05, 0x01, 0x00))
                 out.flush()
                 val method = ByteArray(2)
-                assertEquals(2, input.read(method))
+                var methodRead = 0
+                while (methodRead < method.size) {
+                    val n = input.read(method, methodRead, method.size - methodRead)
+                    assertTrue(n > 0, "socks method EOF")
+                    methodRead += n
+                }
                 out.write(byteArrayOf(0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
                 out.flush()
                 val reply = ByteArray(10)

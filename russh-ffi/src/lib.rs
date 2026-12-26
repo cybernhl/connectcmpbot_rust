@@ -2396,13 +2396,9 @@ where
     if header[0] != 0x05 {
         return Err((0, format!("socks5 bad request version {}", header[0])));
     }
-    if header[1] != 0x01 {
-        // BIND (0x02) / UDP ASSOCIATE (0x03) not implemented.
-        return Err((
-            socks_rep::COMMAND_NOT_SUPPORTED,
-            format!("socks5 command {} not supported (CONNECT only)", header[1]),
-        ));
-    }
+    // Parse (consume) the full address+port even for unsupported
+    // commands before replying: closing a socket with unread request
+    // bytes sends RST and can discard the REP reply (seen on Windows).
     let host = match header[3] {
         0x01 => {
             let mut addr = [0u8; 4];
@@ -2452,6 +2448,13 @@ where
         .read_exact(&mut port_bytes)
         .await
         .map_err(|e| (0, format!("socks5 port read failed: {e}")))?;
+    if header[1] != 0x01 {
+        // BIND (0x02) / UDP ASSOCIATE (0x03) not implemented.
+        return Err((
+            socks_rep::COMMAND_NOT_SUPPORTED,
+            format!("socks5 command {} not supported (CONNECT only)", header[1]),
+        ));
+    }
     Ok((host, u16::from_be_bytes(port_bytes)))
 }
 
