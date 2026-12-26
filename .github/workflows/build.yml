@@ -399,7 +399,10 @@ jobs:
   # 產不出 iOS variant；iOS klib 以本 job artifact 為證據）。
   # 簽章/真機/App Store 不做，未驗證。失敗不遮，annotation 寫死因。
   ios:
-    runs-on: macos-26
+    # macos-26 連續兩 run（137/138）runner 未取得（capacity）；
+    # macos-latest 同期 smoke-cross 皆取得，改用 latest，
+    # Xcode 仍由下方 step 選最新版（Compose 1.11 需新 iOS SDK）。
+    runs-on: macos-latest
     timeout-minutes: 60
     steps:
       - name: Checkout repository
