@@ -156,13 +156,13 @@ class AndroidEngineInstrumentedTest {
      * emulator 以 10.0.2.2 連。certificate 認證（嵌入 test-only
      * user cert + seed 組 PKCS8 私鑰，Java Ed25519 簽名）+ host key
      * certificate 呈現 + agent forwarding 真簽名驗證 + 外部 agent
-     * 明確不支援。capability 22 項（無 AUTH_EXTERNAL_AGENT）。
+     * 明確不支援。capability 23 項（無 AUTH_EXTERNAL_AGENT，含批五 SFTP）。
      * emulator 證據，不等於實機。
      */
     @Test
     fun russhBatch4AuthCompletionOnAndroid() = runBlocking {
         val probe = RusshTransport()
-        assertEquals(22, probe.capabilities.size)
+        assertEquals(23, probe.capabilities.size)
         assertTrue(SshCapability.AUTH_CERTIFICATE in probe.capabilities)
         assertTrue(SshCapability.HOSTKEY_CERTIFICATE in probe.capabilities)
         assertTrue(SshCapability.HOSTKEY_UPDATE_LEARNING in probe.capabilities)

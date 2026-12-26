@@ -460,7 +460,7 @@ class RusshSmokeTest {
         )) {
             assertTrue(capability in probe.capabilities, "missing capability $capability")
         }
-        assertEquals(23, probe.capabilities.size, "russh Desktop capability count")
+        assertEquals(24, probe.capabilities.size, "russh Desktop capability count")
 
         fun passwordCallbacks() = object : SshCallbacks {
             override suspend fun verifyHostKey(
@@ -707,7 +707,7 @@ class RusshSmokeTest {
     /**
      * 批四認證補完真連線驗證（cert server 由 CI 以 cert-dir 模式啟動，
      * RUSSH_SMOKE_CERT_PORT / RUSSH_SMOKE_CERT_DIR）：
-     * - capability Desktop 23 項，含批四五項。
+     * - capability Desktop 24 項，含批四五項與批五 SFTP。
      * - certificate 認證：cert server 只收 cert（password/plain key
      *   全拒），連上即證明 cert 路徑；簽名外包 callback（seed 組
      *   PKCS8 私鑰）。
@@ -738,7 +738,7 @@ class RusshSmokeTest {
         )) {
             assertTrue(capability in probe.capabilities, "missing capability $capability")
         }
-        assertEquals(23, probe.capabilities.size, "russh Desktop capability count")
+        assertEquals(24, probe.capabilities.size, "russh Desktop capability count")
 
         fun readCertBlob(name: String): ByteArray {
             val line = java.io.File(certDir, name).readText().trim()

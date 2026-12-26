@@ -61,9 +61,14 @@ Kotlin 解析回 `SftpResult` 三分類，server status code 不遺失
 （例：`NO_SUCH_FILE`）。C ABI 的 response buffer 由 Rust 配置、
 `cb_russh_sftp_free_buffer(ptr, len)` 釋放。
 
-symlink 參數序在 codec 內固定為介面序 `(target, link)`，
-Rust 側對映 russh-sftp `symlink(linkpath, targetpath)` 時交換，
-只在該處交換（兩邊 KDoc/註解都有標）。
+symlink wire 參數序跟 OpenSSH 慣例 `(targetpath, linkpath)`：
+OpenSSH sftp-server 當年把 spec 序 `(linkpath, targetpath)` 寫反
+並保留至今（其 PROTOCOL 文件明載），多數 server 跟隨 OpenSSH。
+russh-sftp 欄位名是 spec 序、sshlib 也送 spec 序，兩邊都在
+adapter/ffi 層交換成 OpenSSH wire 序（CI 真 sshd 往返驗證；
+run 153 未交換時兩引擎對真 sshd 皆 FAILURE、對自家 smoke FS
+卻通過——這正是真 sshd smoke 存在的理由）。純 spec 序 server
+上 symlink 會反向，介面不做 banner 偵測，文件明載此取捨。
 
 ## cbssh 接法
 

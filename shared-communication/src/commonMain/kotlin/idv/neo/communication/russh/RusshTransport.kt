@@ -780,8 +780,8 @@ class RusshTransport(
             targetPath: String,
             linkPath: String,
         ): SftpResult<Unit> = request(
-            // codec 欄位序 target,link（介面序）；Rust 側對映
-            // russh-sftp symlink(linkpath, targetpath)，勿在這裡交換。
+            // codec 欄位序 target,link（介面序）；ffi 以此序送出
+            // OpenSSH wire 慣例（targetpath 先），勿在這裡交換。
             { u8(RusshSftpCodec.OP_SYMLINK).string(targetPath).string(linkPath) },
             { },
         )

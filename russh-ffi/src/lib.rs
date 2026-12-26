@@ -3930,12 +3930,16 @@ fn sftp_request(sftp_id: i64, request: &[u8]) -> Result<Vec<u8>, String> {
                     .unwrap_or_default();
                 sftp_write_bytes(&mut out, value.as_bytes());
             }
-            // symlink: target, link (interface order; russh-sftp
-            // takes linkpath first, swapped here and only here)
+            // symlink: target, link (interface order). Wire order
+            // must be targetpath,linkpath: OpenSSH sftp-server
+            // reversed the spec order and retained it (PROTOCOL
+            // doc); russh-sftp fields are named linkpath/targetpath
+            // (spec order), so pass target first here to emit the
+            // OpenSSH wire order. Verified against real sshd CI.
             18 => {
                 let target_path = reader.string()?;
                 let link_path = reader.string()?;
-                raw.symlink(link_path, target_path)
+                raw.symlink(target_path, link_path)
                     .await
                     .map_err(|e| sftp_error_string(&e))?;
             }

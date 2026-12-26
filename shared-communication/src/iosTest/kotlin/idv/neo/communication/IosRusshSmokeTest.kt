@@ -203,7 +203,7 @@ class IosRusshSmokeTest {
         )) {
             assertTrue(capability in transport.capabilities, "missing capability $capability")
         }
-        assertEquals(22, transport.capabilities.size, "russh iOS capability count")
+        assertEquals(23, transport.capabilities.size, "russh iOS capability count")
         val received = async {
             val sb = StringBuilder()
             transport.incoming.first { data ->
@@ -245,7 +245,7 @@ class IosRusshSmokeTest {
         println("IOS-RUSSH-BATCH3-OK")
     }
     /**
-     * 批四（cinterop C ABI）：capability 22 項（外部 agent 不在
+     * 批四（cinterop C ABI）：capability 23 項（含批五 SFTP，外部 agent 不在
      * iOS 集內、開啟明確拋 UnsupportedSshFeature）；host key
      * certificate 呈現（連 cert server，verifyHostKey 收到 cert
      * algorithm/isCertificate；認證用 dummy 簽名故意失敗——iOS 無
@@ -274,7 +274,7 @@ class IosRusshSmokeTest {
             SshCapability.AUTH_EXTERNAL_AGENT !in probe.capabilities,
             "external agent must not be claimed on iOS",
         )
-        assertEquals(22, probe.capabilities.size, "russh iOS capability count")
+        assertEquals(23, probe.capabilities.size, "russh iOS capability count")
 
         // External agent explicitly unsupported on iOS.
         val extAgentError = assertFailsWith<UnsupportedSshFeature> {

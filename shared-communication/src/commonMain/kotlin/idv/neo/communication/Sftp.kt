@@ -242,7 +242,11 @@ interface SftpClient {
 
     suspend fun readlink(path: String): SftpResult<String>
 
-    /** 在 [linkPath] 建指向 [targetPath] 的 symlink（參數序同 sshlib）。 */
+    /**
+     * 在 [linkPath] 建指向 [targetPath] 的 symlink（參數序同 sshlib）。
+     * Wire 序跟 OpenSSH sftp-server 保留的反轉慣例（targetpath 先），
+     * 純 spec 序 server 上會反向，見 docs/SFTP.md。
+     */
     suspend fun symlink(targetPath: String, linkPath: String): SftpResult<Unit>
 
     /** 關閉 SFTP session 與其 SSH channel；重複呼叫無害。 */

@@ -920,7 +920,13 @@ private class CbsshSftpClient(
     override suspend fun symlink(
         targetPath: String,
         linkPath: String,
-    ): SftpResult<Unit> = client.symlink(targetPath, linkPath).mapSftp { }
+    ): SftpResult<Unit> =
+        // sshlib sends wire (linkpath, targetpath) spec order, but
+        // OpenSSH sftp-server retained the reversed wire order
+        // (targetpath, linkpath) and most servers follow it; swap
+        // here so the wire matches OpenSSH (real sshd CI verified;
+        // russh side does the same, see docs/SFTP.md).
+        client.symlink(linkPath, targetPath).mapSftp { }
 
     override fun close() {
         handles.clear()

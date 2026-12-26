@@ -1250,18 +1250,22 @@ impl russh_sftp::server::Handler for SmokeSftpHandler {
     async fn symlink(
         &mut self,
         id: u32,
-        linkpath: String,
-        targetpath: String,
+        // russh-sftp names these linkpath/targetpath (spec order),
+        // but the wire convention retained by OpenSSH sftp-server
+        // is targetpath first; smoke FS follows OpenSSH so real
+        // clients and both engines agree (see docs/SFTP.md).
+        wire_targetpath: String,
+        wire_linkpath: String,
     ) -> Result<Status, Self::Error> {
         let mut fs = self.fs.lock().unwrap();
-        let normalized = SmokeFs::normalize(&linkpath);
+        let normalized = SmokeFs::normalize(&wire_linkpath);
         if fs.nodes.contains_key(&normalized) {
             return Err(StatusCode::Failure);
         }
         fs.require_parent_dir(&normalized)?;
         fs.nodes.insert(
             normalized,
-            SmokeNode::Symlink { target: targetpath, attrs: smoke_attrs(0o120777) },
+            SmokeNode::Symlink { target: wire_targetpath, attrs: smoke_attrs(0o120777) },
         );
         Ok(smoke_status(id))
     }
