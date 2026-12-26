@@ -16,10 +16,15 @@ import idv.neo.communication.russh.cinterop.cb_russh_channel_signal
 import idv.neo.communication.russh.cinterop.cb_russh_channel_write
 import idv.neo.communication.russh.cinterop.cb_russh_close
 import idv.neo.communication.russh.cinterop.cb_russh_connect
+import idv.neo.communication.russh.cinterop.cb_russh_forward_close
+import idv.neo.communication.russh.cinterop.cb_russh_forward_dynamic
+import idv.neo.communication.russh.cinterop.cb_russh_forward_local
+import idv.neo.communication.russh.cinterop.cb_russh_forward_remote
 import idv.neo.communication.russh.cinterop.cb_russh_open_channel
 import idv.neo.communication.russh.cinterop.cb_russh_resize
 import idv.neo.communication.russh.cinterop.cb_russh_write
 import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.COpaquePointer
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.StableRef
@@ -67,6 +72,7 @@ internal class CinteropRusshNativeBridge : RusshNativeBridge {
         rekeyAfterMs: Long,
         rekeyAfterBytes: Long,
         ipVersion: Int,
+        jumpHosts: String,
         callbacks: RusshNativeCallbacks,
     ): Long = memScoped {
         val holder = CallbackHolder(callbacks)
@@ -188,6 +194,7 @@ internal class CinteropRusshNativeBridge : RusshNativeBridge {
             rekeyAfterMs,
             rekeyAfterBytes,
             ipVersion,
+            jumpHosts.cstr,
             table.ptr,
             stableRef.asCPointer(),
             errBuf,
@@ -344,6 +351,64 @@ internal class CinteropRusshNativeBridge : RusshNativeBridge {
 
     override fun channelClose(channelId: Long) {
         cb_russh_channel_close(channelId)
+    }
+
+    // ---- Forwarding（批三）：回 -1 時以 err_buf 訊息拋例外 ----
+
+    private fun forward(call: (CPointer<IntVar>, CPointer<ByteVar>, Int) -> Long): LongArray =
+        memScoped {
+            val outBoundPort = alloc<IntVar>()
+            val errBuf = allocArray<ByteVar>(ERR_BUF_SIZE)
+            errBuf[0] = 0.toByte()
+            val forwardId = call(outBoundPort.ptr, errBuf, ERR_BUF_SIZE)
+            if (forwardId < 0) {
+                val message = errBuf.toKString().ifEmpty { "russh forward failed" }
+                throw IllegalStateException(message)
+            }
+            longArrayOf(forwardId, outBoundPort.value.toLong())
+        }
+
+    override fun forwardLocal(
+        handle: Long,
+        bindAddress: String,
+        bindPort: Int,
+        destHost: String,
+        destPort: Int,
+    ): LongArray = forward { outBoundPort, errBuf, errCap ->
+        memScoped {
+            cb_russh_forward_local(
+                handle, bindAddress.cstr, bindPort, destHost.cstr, destPort,
+                outBoundPort, errBuf, errCap,
+            )
+        }
+    }
+
+    override fun forwardRemote(
+        handle: Long,
+        bindAddress: String,
+        bindPort: Int,
+        destHost: String,
+        destPort: Int,
+    ): LongArray = forward { outBoundPort, errBuf, errCap ->
+        memScoped {
+            cb_russh_forward_remote(
+                handle, bindAddress.cstr, bindPort, destHost.cstr, destPort,
+                outBoundPort, errBuf, errCap,
+            )
+        }
+    }
+
+    override fun forwardDynamic(handle: Long, bindAddress: String, bindPort: Int): LongArray =
+        forward { outBoundPort, errBuf, errCap ->
+            memScoped {
+                cb_russh_forward_dynamic(
+                    handle, bindAddress.cstr, bindPort, outBoundPort, errBuf, errCap,
+                )
+            }
+        }
+
+    override fun forwardClose(forwardId: Long) {
+        cb_russh_forward_close(forwardId)
     }
 
     private companion object {

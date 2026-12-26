@@ -45,9 +45,12 @@ import kotlinx.coroutines.withContext
  * keepalive 與壓縮可設定，批二便宜項：crypto preset 對照表
  * （FIPS 只清單符合、非認證；LEGACY/FIPS 發 policy warning）、
  * 演算法順序、rekey 門檻、IP version 位址族選擇，
- * 及 channel 模型（批一）：[openChannel] 額外
+ * channel 模型（批一）：[openChannel] 額外
  * channel 的 PTY/shell/exec/subsystem/env/signal，request 等 server
- * reply、被拒拋例外。Forwarding/X11/agent/SFTP 尚未暴露，呼叫時拋
+ * reply、被拒拋例外，及批三 forwarding + jump：local/remote port
+ * forwarding、SOCKS5 dynamic（TCP CONNECT only，UDP ASSOCIATE/BIND
+ * 明確拒絕）、jump host 多跳（每跳獨立認證/host key 驗證，錯誤
+ * 歸因第幾跳）。X11/agent/SFTP 尚未暴露，呼叫時拋
  * [UnsupportedSshFeature]（engine=RUSSH），不假裝成功。
  *
  * 私鑰不進 Rust：publickey 認證經 [SshCallbacks.onSignatureRequest] 外包簽名。
@@ -87,6 +90,7 @@ class RusshTransport(
 
     private val channelsMutex = kotlinx.coroutines.sync.Mutex()
     private val openChannels = mutableSetOf<RusshChannel>()
+    private val openForwardings = mutableSetOf<RusshForwarding>()
 
     /** 短臨界區（只動集合）；Rust callback thread 也會呼叫，故不用 suspend lock。 */
     private fun <T> synchronizedChannels(block: () -> T): T {
@@ -116,7 +120,24 @@ class RusshTransport(
 
     override suspend fun connect(config: SshConnectionConfig, callbacks: SshCallbacks) {
         // 不支援的設定明確回報，不默默忽略。
-        if (config.jumpHosts.isNotEmpty()) requireCapability(SshCapability.JUMP_HOST)
+        // Jump 驗證對齊 cbssh：上限 32、endpoint 不可重複（cycle）。
+        require(config.jumpHosts.size <= MAX_JUMP_HOSTS) {
+            "jump chain too long: ${config.jumpHosts.size} > $MAX_JUMP_HOSTS"
+        }
+        val endpoints = config.jumpHosts.map { "${it.hostname}:${it.port}" } +
+            "${config.base.hostname}:${config.base.port}"
+        require(endpoints.distinct().size == endpoints.size) {
+            "jump chain contains a cycle: $endpoints"
+        }
+        for (jump in config.jumpHosts) {
+            require(jump.hostname.isNotBlank() && '\t' !in jump.hostname && '\n' !in jump.hostname) {
+                "jump host hostname invalid: ${jump.hostname}"
+            }
+            require(jump.port in 1..65535) { "jump host port out of range: ${jump.port}" }
+            require('\t' !in jump.username && '\n' !in jump.username) {
+                "jump host username invalid"
+            }
+        }
         when (config.proxy) {
             is SshProxy.Socks5 -> requireCapability(SshCapability.PROXY_SOCKS)
             is SshProxy.HttpConnect -> requireCapability(SshCapability.PROXY_HTTP)
@@ -191,6 +212,9 @@ class RusshTransport(
                         IpVersion.V4 -> 1
                         IpVersion.V6 -> 2
                     },
+                    jumpHosts = config.jumpHosts.joinToString("\n") { jump ->
+                        "${jump.hostname}\t${jump.port}\t${jump.username}"
+                    },
                     callbacks = nativeCallbacks,
                 )
             }
@@ -215,7 +239,10 @@ class RusshTransport(
     }
 
     override fun close() {
-        // 先關額外 channel（各自完成 exitInfo），再關 session。
+        // 先關 forwarding 與額外 channel，再關 session。
+        val forwardingsToClose =
+            synchronizedChannels { openForwardings.toList().also { openForwardings.clear() } }
+        forwardingsToClose.forEach { it.close() }
         val channelsToClose = synchronizedChannels { openChannels.toList().also { openChannels.clear() } }
         channelsToClose.forEach { it.close() }
         val h = handle
@@ -374,7 +401,30 @@ class RusshTransport(
         }
     }
 
-    // ---- 尚未暴露的 SSH 專屬能力：明確拋不支援 ----
+    // ---- Forwarding（批三）：local / remote / SOCKS5 dynamic ----
+
+    private fun checkConnectedForForward() {
+        check(handle >= 0 && _state.value == TransportState.Connected) {
+            "russh forwarding before connect"
+        }
+    }
+
+    private fun validateForward(bindPort: Int, destHost: String?, destPort: Int?) {
+        require(bindPort in 0..65535) { "forward bindPort out of range: $bindPort" }
+        if (destHost != null) {
+            require(destHost.isNotBlank()) { "forward destHost is blank" }
+        }
+        if (destPort != null) {
+            require(destPort in 1..65535) { "forward destPort out of range: $destPort" }
+        }
+    }
+
+    private fun registerForwarding(result: LongArray): SshForwarding {
+        check(result.size == 2) { "russh forward result malformed" }
+        val forwarding = RusshForwarding(result[0], result[1].toInt())
+        synchronizedChannels { openForwardings.add(forwarding) }
+        return forwarding
+    }
 
     override suspend fun forwardLocal(
         bindAddress: String,
@@ -383,7 +433,14 @@ class RusshTransport(
         destPort: Int,
     ): SshForwarding {
         requireCapability(SshCapability.FORWARD_LOCAL)
-        error("unreachable")
+        checkConnectedForForward()
+        validateForward(bindPort, destHost, destPort)
+        val h = handle
+        return registerForwarding(
+            withContext(russhIoDispatcher) {
+                nativeBridge.forwardLocal(h, bindAddress, bindPort, destHost, destPort)
+            }
+        )
     }
 
     override suspend fun forwardRemote(
@@ -393,13 +450,50 @@ class RusshTransport(
         destPort: Int,
     ): SshForwarding {
         requireCapability(SshCapability.FORWARD_REMOTE)
-        error("unreachable")
+        checkConnectedForForward()
+        validateForward(bindPort, destHost, destPort)
+        val h = handle
+        return registerForwarding(
+            withContext(russhIoDispatcher) {
+                nativeBridge.forwardRemote(h, bindAddress, bindPort, destHost, destPort)
+            }
+        )
     }
 
+    /**
+     * SOCKS5 dynamic forwarding（ffi 自寫 server）：TCP CONNECT only
+     * （IPv4/domain/IPv6，domain 交 SSH server 解析）、no-auth only；
+     * UDP ASSOCIATE 與 BIND 明確拒絕（REP=7），不假裝支援。
+     */
     override suspend fun forwardDynamic(bindAddress: String, bindPort: Int): SshForwarding {
         requireCapability(SshCapability.FORWARD_DYNAMIC_SOCKS5)
-        error("unreachable")
+        checkConnectedForForward()
+        validateForward(bindPort, null, null)
+        val h = handle
+        return registerForwarding(
+            withContext(russhIoDispatcher) {
+                nativeBridge.forwardDynamic(h, bindAddress, bindPort)
+            }
+        )
     }
+
+    /** Port forwarding handle；close 後停止新連線，進行中 relay 自行結束。 */
+    private inner class RusshForwarding(
+        private val forwardId: Long,
+        override val boundPort: Int,
+    ) : SshForwarding {
+        @Volatile
+        private var closed = false
+
+        override fun close() {
+            if (closed) return
+            closed = true
+            synchronizedChannels { openForwardings.remove(this) }
+            nativeBridge.forwardClose(forwardId)
+        }
+    }
+
+    // ---- 尚未暴露的 SSH 專屬能力：明確拋不支援 ----
 
     override suspend fun requestX11(singleConnection: Boolean) {
         requireCapability(SshCapability.X11_FORWARDING)
@@ -540,6 +634,9 @@ class RusshTransport(
 
         /** russh Limits 資料量上限（1GiB，nonce reuse 防護）。 */
         const val MAX_REKEY_BYTES: Long = 1L shl 30
+
+        /** Jump chain 上限（對齊 cbssh）。 */
+        const val MAX_JUMP_HOSTS: Int = 32
 
         init {
             check(CommunicationProtocol.SSH.defaultPort == 22)

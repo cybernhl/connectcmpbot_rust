@@ -4,6 +4,7 @@ import idv.neo.communication.AlgorithmOrder
 import idv.neo.communication.AuthKey
 import idv.neo.communication.CryptoPolicyPreset
 import idv.neo.communication.IpVersion
+import idv.neo.communication.JumpHost
 import idv.neo.communication.HostKeyInfo
 import idv.neo.communication.PolicyWarning
 import idv.neo.communication.SshCallbacks
@@ -437,6 +438,258 @@ class RusshSmokeTest {
         rekeyTransport.close()
 
         println("RUSSH-SMOKE-BATCH2-OK")
+    }
+
+    /**
+     * 批三真連線驗證：local forward 經 SSH 連到本機 echo、remote
+     * forward 回連、SOCKS5 CONNECT（domain 目標）+ UDP ASSOCIATE
+     * 明確拒絕、jump 一跳連通（第二台 smoke server）+ 錯誤歸因第幾跳。
+     */
+    @Test
+    fun forwardingSocks5AndJumpHost() = runBlocking {
+        if (port == null) { println("RUSSH-SMOKE-SKIP: RUSSH_SMOKE_PORT not set"); return@runBlocking }
+        val targetPort = System.getenv("RUSSH_SMOKE_PORT2")?.toIntOrNull()
+        val probe = RusshTransport()
+        for (capability in listOf(
+            SshCapability.FORWARD_LOCAL,
+            SshCapability.FORWARD_REMOTE,
+            SshCapability.FORWARD_DYNAMIC_SOCKS5,
+            SshCapability.JUMP_HOST,
+        )) {
+            assertTrue(capability in probe.capabilities, "missing capability $capability")
+        }
+        assertEquals(18, probe.capabilities.size, "russh capability count")
+
+        fun passwordCallbacks() = object : SshCallbacks {
+            override suspend fun verifyHostKey(
+                hostname: String,
+                port: Int,
+                key: HostKeyInfo,
+            ): Boolean = true
+
+            override suspend fun onPasswordNeeded(hostname: String, username: String): String =
+                "smoke-pass"
+        }
+
+        // 本機 echo server：accept loop，每連線 echo 回去。
+        val echoServer = java.net.ServerSocket(0)
+        val echoThread = kotlin.concurrent.thread(isDaemon = true) {
+            while (!echoServer.isClosed) {
+                val socket = runCatching { echoServer.accept() }.getOrNull() ?: break
+                kotlin.concurrent.thread(isDaemon = true) {
+                    runCatching {
+                        socket.use {
+                            val input = it.getInputStream()
+                            val output = it.getOutputStream()
+                            val buf = ByteArray(4096)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                output.write(buf, 0, n)
+                                output.flush()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fun socketEcho(portToConnect: Int, payload: String): String {
+            java.net.Socket("127.0.0.1", portToConnect).use { socket ->
+                socket.soTimeout = 10_000
+                socket.getOutputStream().write(payload.encodeToByteArray())
+                socket.getOutputStream().flush()
+                val buf = ByteArray(64)
+                var read = 0
+                while (read < payload.length) {
+                    val n = socket.getInputStream().read(buf, read, buf.size - read)
+                    assertTrue(n > 0, "echo EOF after $read bytes")
+                    read += n
+                }
+                return buf.decodeToString(0, read)
+            }
+        }
+
+        val transport = RusshTransport()
+        withTimeout(30_000) {
+            transport.connect(
+                SshConnectionConfig(hostname = "127.0.0.1", port = port!!, username = "demo"),
+                passwordCallbacks(),
+            )
+        }
+        assertEquals(TransportState.Connected, transport.state.value)
+
+        // Local forward：本機 listen -> direct-tcpip -> echo server。
+        val local = transport.forwardLocal(
+            bindPort = 0, destHost = "127.0.0.1", destPort = echoServer.localPort,
+        )
+        assertTrue(local.boundPort > 0)
+        assertEquals("ping-local", withTimeout(15_000) { socketEcho(local.boundPort, "ping-local") })
+        println("RUSSH-SMOKE-FORWARD-LOCAL-OK bound=${local.boundPort}")
+        local.close()
+        // close 後 listener 應停止接受（輪詢等 abort 生效）。
+        var refused = false
+        repeat(50) {
+            if (!refused) {
+                refused = runCatching {
+                    java.net.Socket("127.0.0.1", local.boundPort).close()
+                    false
+                }.getOrDefault(true)
+                if (!refused) kotlinx.coroutines.delay(100)
+            }
+        }
+        assertTrue(refused, "local forward listener still accepting after close")
+
+        // SOCKS5 dynamic：CONNECT domain 目標（server 解析 localhost）。
+        val dynamic = transport.forwardDynamic(bindPort = 0)
+        assertTrue(dynamic.boundPort > 0)
+        val socksEcho = withTimeout(15_000) {
+            java.net.Socket("127.0.0.1", dynamic.boundPort).use { socket ->
+                socket.soTimeout = 10_000
+                val out = socket.getOutputStream()
+                val input = socket.getInputStream()
+                out.write(byteArrayOf(0x05, 0x01, 0x00))
+                out.flush()
+                val method = ByteArray(2)
+                assertEquals(2, input.read(method))
+                assertEquals(0x00, method[1].toInt(), "socks method")
+                val domain = "localhost".encodeToByteArray()
+                out.write(
+                    byteArrayOf(0x05, 0x01, 0x00, 0x03, domain.size.toByte()) + domain +
+                        byteArrayOf(
+                            (echoServer.localPort shr 8).toByte(),
+                            echoServer.localPort.toByte(),
+                        )
+                )
+                out.flush()
+                val reply = ByteArray(10)
+                var read = 0
+                while (read < reply.size) {
+                    val n = input.read(reply, read, reply.size - read)
+                    assertTrue(n > 0, "socks reply EOF")
+                    read += n
+                }
+                assertEquals(0x00, reply[1].toInt(), "socks CONNECT reply code")
+                out.write("ping-socks".encodeToByteArray())
+                out.flush()
+                val buf = ByteArray(64)
+                val n = input.read(buf)
+                buf.decodeToString(0, n)
+            }
+        }
+        assertEquals("ping-socks", socksEcho)
+        println("RUSSH-SMOKE-SOCKS5-OK bound=${dynamic.boundPort}")
+
+        // UDP ASSOCIATE 明確拒絕 REP=7，不假裝支援。
+        val udpRep = withTimeout(15_000) {
+            java.net.Socket("127.0.0.1", dynamic.boundPort).use { socket ->
+                socket.soTimeout = 10_000
+                val out = socket.getOutputStream()
+                val input = socket.getInputStream()
+                out.write(byteArrayOf(0x05, 0x01, 0x00))
+                out.flush()
+                val method = ByteArray(2)
+                assertEquals(2, input.read(method))
+                out.write(byteArrayOf(0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                out.flush()
+                val reply = ByteArray(10)
+                var read = 0
+                while (read < reply.size) {
+                    val n = input.read(reply, read, reply.size - read)
+                    assertTrue(n > 0, "socks udp reply EOF")
+                    read += n
+                }
+                reply[1].toInt()
+            }
+        }
+        assertEquals(0x07, udpRep, "UDP ASSOCIATE must be refused with REP=7")
+        dynamic.close()
+        println("RUSSH-SMOKE-SOCKS5-UDP-REFUSED-OK")
+
+        // Remote forward：server 側開埠 -> forwarded-tcpip -> echo。
+        val remote = transport.forwardRemote(
+            bindAddress = "127.0.0.1", bindPort = 0,
+            destHost = "127.0.0.1", destPort = echoServer.localPort,
+        )
+        assertTrue(remote.boundPort > 0, "remote boundPort=${remote.boundPort}")
+        assertEquals(
+            "ping-remote",
+            withTimeout(15_000) { socketEcho(remote.boundPort, "ping-remote") },
+        )
+        println("RUSSH-SMOKE-FORWARD-REMOTE-OK bound=${remote.boundPort}")
+        remote.close()
+        transport.close()
+
+        // Jump 一跳：經第一台 smoke server 跳到第二台，shell echo 通。
+        if (targetPort != null) {
+            val jumpTransport = RusshTransport()
+            val received = async {
+                val sb = StringBuilder()
+                jumpTransport.incoming.first { data ->
+                    sb.append(data.decodeToString())
+                    sb.contains("SMOKE-ECHO:via-jump")
+                }
+                sb.toString()
+            }
+            withTimeout(30_000) {
+                jumpTransport.connect(
+                    SshConnectionConfig(
+                        hostname = "127.0.0.1", port = targetPort, username = "demo",
+                    ).copy(jumpHosts = listOf(JumpHost("127.0.0.1", port!!, "demo"))),
+                    passwordCallbacks(),
+                )
+            }
+            assertEquals(TransportState.Connected, jumpTransport.state.value)
+            jumpTransport.write("via-jump\n".encodeToByteArray())
+            assertTrue(withTimeout(15_000) { received.await() }.contains("SMOKE-OK"))
+            println("RUSSH-SMOKE-JUMP-OK")
+            jumpTransport.close()
+
+            // 錯誤歸因：jump 通、target 不通 -> hop 2/2 target。
+            val badTarget = RusshTransport()
+            val badTargetError = assertFailsWith<Exception> {
+                withTimeout(30_000) {
+                    badTarget.connect(
+                        SshConnectionConfig(
+                            hostname = "127.0.0.1", port = 1, username = "demo",
+                        ).copy(jumpHosts = listOf(JumpHost("127.0.0.1", port!!, "demo"))),
+                        passwordCallbacks(),
+                    )
+                }
+            }
+            assertTrue(
+                badTargetError.message?.contains("jump hop 2/2") == true &&
+                    badTargetError.message?.contains("target") == true,
+                "jump target error attribution: ${badTargetError.message}",
+            )
+            badTarget.close()
+
+            // 錯誤歸因：jump 本身不通 -> hop 1/2 jump。
+            val badJump = RusshTransport()
+            val badJumpError = assertFailsWith<Exception> {
+                withTimeout(30_000) {
+                    badJump.connect(
+                        SshConnectionConfig(
+                            hostname = "127.0.0.1", port = targetPort, username = "demo",
+                        ).copy(jumpHosts = listOf(JumpHost("127.0.0.1", 1, "demo"))),
+                        passwordCallbacks(),
+                    )
+                }
+            }
+            assertTrue(
+                badJumpError.message?.contains("jump hop 1/2") == true &&
+                    badJumpError.message?.contains("(jump ") == true,
+                "jump hop error attribution: ${badJumpError.message}",
+            )
+            badJump.close()
+            println("RUSSH-SMOKE-JUMP-ERROR-ATTRIBUTION-OK")
+        } else {
+            println("RUSSH-SMOKE-JUMP-SKIP: RUSSH_SMOKE_PORT2 not set")
+        }
+
+        echoServer.close()
+        echoThread.join(2_000)
+        println("RUSSH-SMOKE-BATCH3-OK")
     }
 
     private fun sshString(bytes: ByteArray): ByteArray {

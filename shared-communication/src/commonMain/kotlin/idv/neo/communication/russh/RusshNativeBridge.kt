@@ -18,7 +18,11 @@ internal interface RusshNativeBridge {
      * 批二 options：[cryptoPreset] "" = 不用 preset，否則
      * DEFAULT/FUTURE/FIPS/LEGACY；*_order 逗號分隔演算法名，
      * "" = 該類不指定；[rekeyAfterMs]/[rekeyAfterBytes] -1 = 預設、
-     * 0 = 停用門檻；[ipVersion] 0=AUTO、1=IPv4、2=IPv6。
+     * 0 = 停用門檻；[ipVersion] 0=AUTO、1=IPv4、2=IPv6（jump 時只套
+     * 第一跳）。
+     *
+     * 批三 [jumpHosts]：每跳 "host\tport\tusername"、跳間 '\n' 分隔，
+     * "" = 無 jump；逐跳 connect_stream + 獨立認證，錯誤歸因第幾跳。
      */
     fun connect(
         host: String,
@@ -40,6 +44,7 @@ internal interface RusshNativeBridge {
         rekeyAfterMs: Long,
         rekeyAfterBytes: Long,
         ipVersion: Int,
+        jumpHosts: String,
         callbacks: RusshNativeCallbacks,
     ): Long
 
@@ -84,6 +89,35 @@ internal interface RusshNativeBridge {
     fun channelEof(channelId: Long)
 
     fun channelClose(channelId: Long)
+
+    // ---- Forwarding（批三）----
+    // 阻塞到 listener bind / server 回 tcpip-forward reply；失敗拋例外。
+    // 回傳 longArrayOf(forwardId, boundPort)；boundPort 為實際綁定 port
+    // （請求 0 時由系統/伺服器分配）。close 停止新連線（listener 關閉 /
+    // route 移除 + cancel-tcpip-forward），進行中的 relay 自行結束。
+    // SOCKS5 dynamic 為 ffi 自寫 server：TCP CONNECT only（IPv4/domain/
+    // IPv6，domain 交 SSH server 解析）、no-auth only，UDP ASSOCIATE 與
+    // BIND 明確拒絕（REP=7）。
+
+    fun forwardLocal(
+        handle: Long,
+        bindAddress: String,
+        bindPort: Int,
+        destHost: String,
+        destPort: Int,
+    ): LongArray
+
+    fun forwardRemote(
+        handle: Long,
+        bindAddress: String,
+        bindPort: Int,
+        destHost: String,
+        destPort: Int,
+    ): LongArray
+
+    fun forwardDynamic(handle: Long, bindAddress: String, bindPort: Int): LongArray
+
+    fun forwardClose(forwardId: Long)
 }
 
 /** 額外 channel 的 Rust 同步回呼；onClosed 每 channel 只觸發一次。 */

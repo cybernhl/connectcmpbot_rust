@@ -171,4 +171,78 @@ class IosRusshSmokeTest {
         println("IOS-RUSSH-CHANNEL-OK")
         transport.close()
     }
+    /**
+     * 批三（cinterop C ABI）：jump 一跳連通（jump 用 localhost、target
+     * 用 127.0.0.1，同一台 smoke server 也能分 endpoint）+ local/
+     * dynamic/remote forwarding 開關與 boundPort。forwarding 資料路徑
+     * 由 JVM smoke 證明（同一份 Rust），iOS 這裡證明 C ABI 接線與
+     * jump 真連線；simulator 證據不等於真機。
+     */
+    @Test
+    fun russhForwardingAndJump() = runBlocking {
+        if (port == null) {
+            println("IOS-RUSSH-BATCH3-SKIP: RUSSH_SMOKE_PORT not set")
+            return@runBlocking
+        }
+        val callbacks = object : SshCallbacks {
+            override suspend fun verifyHostKey(
+                hostname: String,
+                port: Int,
+                key: HostKeyInfo,
+            ): Boolean = true
+
+            override suspend fun onPasswordNeeded(hostname: String, username: String): String =
+                "smoke-pass"
+        }
+        val transport = RusshTransport()
+        for (capability in listOf(
+            SshCapability.FORWARD_LOCAL,
+            SshCapability.FORWARD_REMOTE,
+            SshCapability.FORWARD_DYNAMIC_SOCKS5,
+            SshCapability.JUMP_HOST,
+        )) {
+            assertTrue(capability in transport.capabilities, "missing capability $capability")
+        }
+        assertEquals(18, transport.capabilities.size, "russh capability count")
+        val received = async {
+            val sb = StringBuilder()
+            transport.incoming.first { data ->
+                sb.append(data.decodeToString())
+                sb.contains("SMOKE-ECHO:via-jump-ios")
+            }
+            sb.toString()
+        }
+        withTimeout(30_000) {
+            transport.connect(
+                SshConnectionConfig(
+                    hostname = "127.0.0.1", port = port!!, username = "demo",
+                ).copy(jumpHosts = listOf(JumpHost("localhost", port!!, "demo"))),
+                callbacks,
+            )
+        }
+        assertEquals(TransportState.Connected, transport.state.value)
+        transport.write("via-jump-ios\n".encodeToByteArray())
+        assertTrue(withTimeout(15_000) { received.await() }.contains("SMOKE-OK"))
+        println("IOS-RUSSH-JUMP-OK")
+
+        val local = transport.forwardLocal(bindPort = 0, destHost = "127.0.0.1", destPort = port!!)
+        assertTrue(local.boundPort > 0, "local boundPort=${local.boundPort}")
+        local.close()
+        val dynamic = transport.forwardDynamic(bindPort = 0)
+        assertTrue(dynamic.boundPort > 0, "dynamic boundPort=${dynamic.boundPort}")
+        dynamic.close()
+        val remote = transport.forwardRemote(
+            bindAddress = "127.0.0.1", bindPort = 0,
+            destHost = "127.0.0.1", destPort = port!!,
+        )
+        assertTrue(remote.boundPort > 0, "remote boundPort=${remote.boundPort}")
+        remote.close()
+        println(
+            "IOS-RUSSH-FORWARD-OK local=${local.boundPort} " +
+                "dynamic=${dynamic.boundPort} remote=${remote.boundPort}"
+        )
+        transport.close()
+        println("IOS-RUSSH-BATCH3-OK")
+    }
+
 }

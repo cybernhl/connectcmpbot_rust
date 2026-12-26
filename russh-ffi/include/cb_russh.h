@@ -75,6 +75,12 @@ typedef struct CbRusshCallbacks {
  *   正值 = 門檻（bytes 上限 1GiB，超過 clamp）。
  * - ip_version：0 = AUTO，1 = IPv4 only，2 = IPv6 only；
  *   解析後依位址族篩選，篩完無位址明確失敗，不默默改族。
+ *   jump 時只套第一跳。
+ *
+ * 批三 jump_hosts：每跳 "host\tport\tusername"、跳間 '\n' 分隔，
+ * "" = 無 jump。逐跳 connect_stream（後續跳走前一跳 direct-tcpip
+ * channel）+ 獨立認證/host key 驗證（回呼以該跳 hostname 區分），
+ * 失敗錯誤歸因第幾跳（jump hop k/N）。上限 32 跳。
  */
 int64_t cb_russh_connect(const char *host, int32_t port, const char *username,
                          const char *term, int32_t columns, int32_t rows,
@@ -85,7 +91,7 @@ int64_t cb_russh_connect(const char *host, int32_t port, const char *username,
                          const char *cipher_order, const char *mac_order,
                          const char *compression_order,
                          int64_t rekey_after_ms, int64_t rekey_after_bytes,
-                         int32_t ip_version,
+                         int32_t ip_version, const char *jump_hosts,
                          const CbRusshCallbacks *callbacks, void *user,
                          char *err_buf, int32_t err_cap);
 
@@ -137,6 +143,31 @@ void cb_russh_channel_resize(int64_t channel_id, int32_t columns, int32_t rows,
                              int32_t width_px, int32_t height_px);
 void cb_russh_channel_eof(int64_t channel_id);
 void cb_russh_channel_close(int64_t channel_id);
+
+/*
+ * Forwarding（批三）：local（本機 listener -> direct-tcpip）、remote
+ * （tcpip-forward，server 開埠回連 forwarded-tcpip -> 本機 dest）、
+ * dynamic SOCKS5（ffi 自寫 server，TCP CONNECT only、no-auth only，
+ * UDP ASSOCIATE/BIND 明確拒絕 REP=7；domain 交 SSH server 解析）。
+ * 阻塞到 bind / server reply；成功回 forward id（>0）並把實際綁定
+ * port 寫入 *out_bound_port（請求 0 時由系統/伺服器分配），失敗回
+ * -1 + err_buf。cb_russh_forward_close 停止新連線（listener 關閉 /
+ * route 移除 + cancel-tcpip-forward），進行中 relay 自行結束。
+ * bind_address 空字串：local/dynamic 為 127.0.0.1（不默默全介面），
+ * remote 原樣交 server 決定。
+ */
+int64_t cb_russh_forward_local(int64_t handle, const char *bind_address,
+                               int32_t bind_port, const char *dest_host,
+                               int32_t dest_port, int32_t *out_bound_port,
+                               char *err_buf, int32_t err_cap);
+int64_t cb_russh_forward_remote(int64_t handle, const char *bind_address,
+                                int32_t bind_port, const char *dest_host,
+                                int32_t dest_port, int32_t *out_bound_port,
+                                char *err_buf, int32_t err_cap);
+int64_t cb_russh_forward_dynamic(int64_t handle, const char *bind_address,
+                                 int32_t bind_port, int32_t *out_bound_port,
+                                 char *err_buf, int32_t err_cap);
+void cb_russh_forward_close(int64_t forward_id);
 
 #ifdef __cplusplus
 }

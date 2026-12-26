@@ -13,9 +13,14 @@ object SshEngineCapabilities {
      * exec/subsystem/env/signal，request 等 server reply、被拒拋例外
      * （signal 協定上無 reply，只保證送出）；加批二便宜項（0.0.Z）：
      * crypto preset 對照表（FIPS 只清單符合、非認證）、演算法順序、
-     * rekey 門檻、IP version 位址族選擇。
+     * rekey 門檻、IP version 位址族選擇；加批三 forwarding + jump
+     * （0.A.A）：local/remote port forwarding、SOCKS5 dynamic
+     * （ffi 自寫 server，TCP CONNECT only，UDP ASSOCIATE/BIND 明確
+     * 拒絕 REP=7、no-auth only）、jump host 多跳（上限 32，錯誤
+     * 歸因第幾跳）。
      */
     val RUSSH: Set<SshCapability> = setOf(
+        SshCapability.JUMP_HOST,
         SshCapability.IP_VERSION_SELECT,
         SshCapability.AUTH_PASSWORD,
         SshCapability.AUTH_PUBLICKEY,
@@ -26,6 +31,9 @@ object SshEngineCapabilities {
         SshCapability.CHANNEL_SUBSYSTEM,
         SshCapability.CHANNEL_ENV,
         SshCapability.CHANNEL_SIGNAL,
+        SshCapability.FORWARD_LOCAL,
+        SshCapability.FORWARD_REMOTE,
+        SshCapability.FORWARD_DYNAMIC_SOCKS5,
         SshCapability.COMPRESSION,
         SshCapability.KEEPALIVE_CONFIG,
         SshCapability.REKEY_CONFIG,

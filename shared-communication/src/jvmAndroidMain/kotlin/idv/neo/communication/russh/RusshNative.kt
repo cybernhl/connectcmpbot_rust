@@ -76,6 +76,7 @@ internal object RusshNative {
         rekeyAfterMs: Long,
         rekeyAfterBytes: Long,
         ipVersion: Int,
+        jumpHosts: String,
         callbacks: RusshNativeCallbacks,
     ): Long
 
@@ -115,6 +116,28 @@ internal object RusshNative {
     external fun channelEof(channelId: Long)
 
     external fun channelClose(channelId: Long)
+
+    // Forwarding（批三）：回傳 longArrayOf(forwardId, boundPort)，
+    // 失敗 Rust throw RuntimeException。
+    external fun forwardLocal(
+        handle: Long,
+        bindAddress: String,
+        bindPort: Int,
+        destHost: String,
+        destPort: Int,
+    ): LongArray
+
+    external fun forwardRemote(
+        handle: Long,
+        bindAddress: String,
+        bindPort: Int,
+        destHost: String,
+        destPort: Int,
+    ): LongArray
+
+    external fun forwardDynamic(handle: Long, bindAddress: String, bindPort: Int): LongArray
+
+    external fun forwardClose(forwardId: Long)
 }
 
 /** JNI 版 [RusshNativeBridge]。 */
@@ -139,6 +162,7 @@ internal class JniRusshNativeBridge : RusshNativeBridge {
         rekeyAfterMs: Long,
         rekeyAfterBytes: Long,
         ipVersion: Int,
+        jumpHosts: String,
         callbacks: RusshNativeCallbacks,
     ): Long {
         RusshNative.ensureLoaded()
@@ -147,7 +171,7 @@ internal class JniRusshNativeBridge : RusshNativeBridge {
             widthPx, heightPx, keepaliveMs, compression,
             cryptoPreset, kexOrder, hostKeyOrder, cipherOrder,
             macOrder, compressionOrder, rekeyAfterMs, rekeyAfterBytes,
-            ipVersion, callbacks,
+            ipVersion, jumpHosts, callbacks,
         )
     }
 
@@ -196,6 +220,35 @@ internal class JniRusshNativeBridge : RusshNativeBridge {
     override fun channelEof(channelId: Long) = RusshNative.channelEof(channelId)
 
     override fun channelClose(channelId: Long) = RusshNative.channelClose(channelId)
+
+    override fun forwardLocal(
+        handle: Long,
+        bindAddress: String,
+        bindPort: Int,
+        destHost: String,
+        destPort: Int,
+    ): LongArray {
+        RusshNative.ensureLoaded()
+        return RusshNative.forwardLocal(handle, bindAddress, bindPort, destHost, destPort)
+    }
+
+    override fun forwardRemote(
+        handle: Long,
+        bindAddress: String,
+        bindPort: Int,
+        destHost: String,
+        destPort: Int,
+    ): LongArray {
+        RusshNative.ensureLoaded()
+        return RusshNative.forwardRemote(handle, bindAddress, bindPort, destHost, destPort)
+    }
+
+    override fun forwardDynamic(handle: Long, bindAddress: String, bindPort: Int): LongArray {
+        RusshNative.ensureLoaded()
+        return RusshNative.forwardDynamic(handle, bindAddress, bindPort)
+    }
+
+    override fun forwardClose(forwardId: Long) = RusshNative.forwardClose(forwardId)
 }
 
 internal actual fun createRusshNativeBridge(): RusshNativeBridge = JniRusshNativeBridge()
