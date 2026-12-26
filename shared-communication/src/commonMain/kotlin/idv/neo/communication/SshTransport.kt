@@ -96,13 +96,24 @@ class UnsupportedSshFeature(
     }
 )
 
-/** IP 版本選擇（cbssh 有，russh 無）。 */
+/** IP 版本選擇：連線位址族篩選（V4/V6 篩完無位址明確失敗，不默默改族）。 */
 enum class IpVersion { AUTO, V4, V6 }
 
-/** 演算法政策 preset（cbssh 有，russh 只有演算法順序）。 */
+/**
+ * 演算法政策 preset。cbssh 用 sshlib 原生 preset；russh 以對照表
+ * 映射到 Preferred 演算法清單（見 russh-ffi preset 表）。
+ * FIPS 只是演算法清單符合 FIPS 核准名單，不是 FIPS 認證模組，
+ * 不宣稱認證。LEGACY 放寬 SHA-1 類演算法，兩引擎都會發
+ * [PolicyWarning]（russh 清單限本 crate 編入範圍，無 3des/aes-cbc）。
+ */
 enum class CryptoPolicyPreset { DEFAULT, FUTURE, FIPS, LEGACY }
 
-/** 演算法順序（russh Preferred 形狀；cbssh 側轉譯）。空清單表示用引擎預設。 */
+/**
+ * 演算法順序（SSH 名稱清單）。空清單表示該類用 preset 或引擎預設；
+ * 非空整類取代 preset 該類（cbssh 側與 policy 衝突時 sshlib 拋錯，
+ * russh 側取代）。未知/未編入的演算法名連線時明確拋錯，不默默忽略。
+ * compression 非空時壓過 [SshConnectionConfig.compression] 布林。
+ */
 data class AlgorithmOrder(
     val kex: List<String> = emptyList(),
     val hostKey: List<String> = emptyList(),
@@ -137,9 +148,12 @@ data class SshConnectionConfig(
     val compression: Boolean = false,
     /** null 表示用引擎預設；0 表示停用 keepalive。 */
     val keepaliveIntervalMs: Long? = null,
-    /** rekey 時間門檻（毫秒）；null 表示用引擎預設。 */
+    /** rekey 時間門檻（毫秒）；null 用引擎預設，0 停用（russh 近似）。 */
     val rekeyAfterMs: Long? = null,
-    /** rekey 資料量門檻（bytes）；null 表示用引擎預設。 */
+    /**
+     * rekey 資料量門檻（bytes，讀寫各計）；null 用引擎預設，0 停用。
+     * russh 上限 1GiB，超過時 RusshTransport 明確拋錯（不默默 clamp）。
+     */
     val rekeyAfterBytes: Long? = null,
     val cryptoPolicy: CryptoPolicyPreset? = null,
     val algorithmOrder: AlgorithmOrder = AlgorithmOrder(),
@@ -244,7 +258,7 @@ data class KeyboardInteractivePrompt(
     val echo: Boolean,
 )
 
-/** 演算法政策警告（cbssh 有，russh 不呼叫）。 */
+/** 演算法政策警告（cbssh 原生；russh LEGACY/FIPS preset 合成發出）。 */
 data class PolicyWarning(
     val code: String,
     val message: String,
@@ -288,7 +302,7 @@ interface SshCallbacks {
     /** 認證 banner。 */
     suspend fun onBanner(message: String) {}
 
-    /** 演算法政策警告（僅 cbssh 呼叫）。 */
+    /** 演算法政策警告（cbssh 原生；russh LEGACY/FIPS preset 時呼叫）。 */
     suspend fun onAlgorithmPolicyWarning(warning: PolicyWarning) {}
 }
 

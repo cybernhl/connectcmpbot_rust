@@ -61,11 +61,31 @@ typedef struct CbRusshCallbacks {
  * 成功回傳 handle（>0）；失敗回傳 -1，錯誤訊息寫入 err_buf（NUL 結尾）。
  * callbacks 結構與 user 指標在連線存活期間必須有效（callback 會在
  * 背景 thread 被呼叫，直到 cb_russh_close 後 on_closed 為止）。
+ *
+ * 批二 connect options：
+ * - crypto_preset：""（不用）或 "DEFAULT"/"FUTURE"/"FIPS"/"LEGACY"
+ *   （cbssh preset 名稱對 russh Preferred 清單的對照表；FIPS 只是
+ *   演算法清單符合，非 FIPS 認證模組）。
+ * - *_order：使用者指定演算法順序，逗號分隔 SSH 名稱；"" = 該類
+ *   不指定（用 preset 或預設），非空整類取代 preset 該類。
+ *   未知/未編入的演算法名連線失敗並在 err_buf 明確回報。
+ *   compression_order 非空時壓過 compression 布林。
+ * - rekey_after_ms / rekey_after_bytes：-1 = russh 預設
+ *   （3600s / 1GiB），0 = 停用該門檻（近似，russh 無真停用），
+ *   正值 = 門檻（bytes 上限 1GiB，超過 clamp）。
+ * - ip_version：0 = AUTO，1 = IPv4 only，2 = IPv6 only；
+ *   解析後依位址族篩選，篩完無位址明確失敗，不默默改族。
  */
 int64_t cb_russh_connect(const char *host, int32_t port, const char *username,
                          const char *term, int32_t columns, int32_t rows,
                          int32_t width_px, int32_t height_px,
                          int64_t keepalive_ms, int32_t compression,
+                         const char *crypto_preset,
+                         const char *kex_order, const char *host_key_order,
+                         const char *cipher_order, const char *mac_order,
+                         const char *compression_order,
+                         int64_t rekey_after_ms, int64_t rekey_after_bytes,
+                         int32_t ip_version,
                          const CbRusshCallbacks *callbacks, void *user,
                          char *err_buf, int32_t err_cap);
 

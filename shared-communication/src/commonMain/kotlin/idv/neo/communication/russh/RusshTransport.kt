@@ -2,8 +2,11 @@ package idv.neo.communication.russh
 
 import idv.neo.communication.CommunicationProtocol
 import idv.neo.communication.ConnectionConfig
+import idv.neo.communication.CryptoPolicyPreset
 import idv.neo.communication.HostKeyInfo
+import idv.neo.communication.IpVersion
 import idv.neo.communication.KeyboardInteractivePrompt
+import idv.neo.communication.PolicyWarning
 import idv.neo.communication.SshAgentProvider
 import idv.neo.communication.SshCallbacks
 import idv.neo.communication.SshCapability
@@ -39,7 +42,10 @@ import kotlinx.coroutines.withContext
  *
  * 目前範圍：connect + host key 驗證回呼 + password / publickey（簽名外包）/
  * keyboard-interactive 認證 + PTY shell channel + resize + close，
- * keepalive 與壓縮可設定，及 channel 模型（批一）：[openChannel] 額外
+ * keepalive 與壓縮可設定，批二便宜項：crypto preset 對照表
+ * （FIPS 只清單符合、非認證；LEGACY/FIPS 發 policy warning）、
+ * 演算法順序、rekey 門檻、IP version 位址族選擇，
+ * 及 channel 模型（批一）：[openChannel] 額外
  * channel 的 PTY/shell/exec/subsystem/env/signal，request 等 server
  * reply、被拒拋例外。Forwarding/X11/agent/SFTP 尚未暴露，呼叫時拋
  * [UnsupportedSshFeature]（engine=RUSSH），不假裝成功。
@@ -72,6 +78,10 @@ class RusshTransport(
 
     @Volatile
     private var handle: Long = -1L
+
+    /** 本次連線的 policy warning（LEGACY/FIPS preset 合成），併入 connectionInfo。 */
+    @Volatile
+    private var policyWarnings: List<PolicyWarning> = emptyList()
 
     private val nativeBridge: RusshNativeBridge by lazy { createRusshNativeBridge() }
 
@@ -112,10 +122,45 @@ class RusshTransport(
             is SshProxy.HttpConnect -> requireCapability(SshCapability.PROXY_HTTP)
             SshProxy.None -> Unit
         }
-        if (config.cryptoPolicy != null) requireCapability(SshCapability.CRYPTO_POLICY_PRESET)
-        if (config.algorithmOrder != idv.neo.communication.AlgorithmOrder()) {
-            requireCapability(SshCapability.ALGORITHM_ORDER)
+        // 批二設定驗證（對齊 cbssh validateConfig 形狀，明確拋錯）。
+        require((config.keepaliveIntervalMs ?: 0) >= 0) { "keepaliveIntervalMs must be >= 0" }
+        require((config.rekeyAfterMs ?: 0) >= 0) { "rekeyAfterMs must be >= 0" }
+        require((config.rekeyAfterBytes ?: 0) >= 0) { "rekeyAfterBytes must be >= 0" }
+        require((config.rekeyAfterBytes ?: 0) <= MAX_REKEY_BYTES) {
+            "rekeyAfterBytes ${config.rekeyAfterBytes} exceeds russh limit $MAX_REKEY_BYTES (1GiB)"
         }
+        val order = config.algorithmOrder
+        for ((category, names) in listOf(
+            "kex" to order.kex,
+            "hostKey" to order.hostKey,
+            "cipher" to order.cipher,
+            "mac" to order.mac,
+            "compression" to order.compression,
+        )) {
+            require(names.all { it.isNotBlank() && ',' !in it }) {
+                "algorithmOrder.$category contains blank or comma-bearing name: $names"
+            }
+        }
+
+        // preset warning 合成（cbssh LEGACY+warning 形狀；FIPS 註明非認證）。
+        policyWarnings = when (config.cryptoPolicy) {
+            CryptoPolicyPreset.LEGACY -> listOf(
+                PolicyWarning(
+                    code = "cryptoPolicy/legacy",
+                    message = "LEGACY preset allows SHA-1 era algorithms " +
+                        "(russh list limited to compiled-in algorithms; no 3des/aes-cbc)",
+                )
+            )
+            CryptoPolicyPreset.FIPS -> listOf(
+                PolicyWarning(
+                    code = "cryptoPolicy/fips-list-only",
+                    message = "FIPS preset restricts to FIPS-approved algorithm names only; " +
+                        "this is not a FIPS-validated module",
+                )
+            )
+            else -> emptyList()
+        }
+        policyWarnings.forEach { callbacks.onAlgorithmPolicyWarning(it) }
 
         _state.value = TransportState.Connecting
         try {
@@ -133,6 +178,19 @@ class RusshTransport(
                     heightPx = base.heightPx,
                     keepaliveMs = config.keepaliveIntervalMs ?: 0L,
                     compression = config.compression,
+                    cryptoPreset = config.cryptoPolicy?.name ?: "",
+                    kexOrder = order.kex.joinToString(","),
+                    hostKeyOrder = order.hostKey.joinToString(","),
+                    cipherOrder = order.cipher.joinToString(","),
+                    macOrder = order.mac.joinToString(","),
+                    compressionOrder = order.compression.joinToString(","),
+                    rekeyAfterMs = config.rekeyAfterMs ?: -1L,
+                    rekeyAfterBytes = config.rekeyAfterBytes ?: -1L,
+                    ipVersion = when (config.ipVersion) {
+                        IpVersion.AUTO -> 0
+                        IpVersion.V4 -> 1
+                        IpVersion.V6 -> 2
+                    },
                     callbacks = nativeCallbacks,
                 )
             }
@@ -434,6 +492,7 @@ class RusshTransport(
                 macAlgorithm = mac,
                 compressionAlgorithm = compression,
                 postQuantumKex = kex.contains("mlkem") || kex.contains("sntrup"),
+                policyWarnings = policyWarnings,
             )
         }
 
@@ -478,6 +537,9 @@ class RusshTransport(
     companion object {
         /** 此引擎的 capability（與 [SshEngineCapabilities.RUSSH] 一致）。 */
         val CAPABILITIES: Set<SshCapability> = SshEngineCapabilities.RUSSH
+
+        /** russh Limits 資料量上限（1GiB，nonce reuse 防護）。 */
+        const val MAX_REKEY_BYTES: Long = 1L shl 30
 
         init {
             check(CommunicationProtocol.SSH.defaultPort == 22)

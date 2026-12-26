@@ -1,7 +1,11 @@
 package idv.neo.communication.russh
 
+import idv.neo.communication.AlgorithmOrder
 import idv.neo.communication.AuthKey
+import idv.neo.communication.CryptoPolicyPreset
+import idv.neo.communication.IpVersion
 import idv.neo.communication.HostKeyInfo
+import idv.neo.communication.PolicyWarning
 import idv.neo.communication.SshCallbacks
 import idv.neo.communication.SshCapability
 import idv.neo.communication.SshConnectionConfig
@@ -237,6 +241,202 @@ class RusshSmokeTest {
         // Collector 的 collect 永不結束，不取消 runBlocking 會等子協程
         // 永遠掛著（run 130-133 test step timeout 根因）。
         scope.coroutineContext[kotlinx.coroutines.Job]?.children?.forEach { it.cancel() }
+    }
+
+    /**
+     * 批二真連線驗證：四個 preset 都能連（FIPS 清單符合、非認證，
+     * LEGACY/FIPS 發 warning）、algorithm order 協商結果生效
+     * （kex/cipher/mac 斷言 connectionInfo）、未知演算法明確失敗、
+     * IP version V4 連通 + V6 對 v4 位址明確失敗（篩選證據）、
+     * rekey 小門檻下連線存活且 echo 正常。
+     */
+    @Test
+    fun presetAlgorithmOrderIpVersionRekey() = runBlocking {
+        if (port == null) { println("RUSSH-SMOKE-SKIP: RUSSH_SMOKE_PORT not set"); return@runBlocking }
+        val probe = RusshTransport()
+        for (capability in listOf(
+            SshCapability.CRYPTO_POLICY_PRESET,
+            SshCapability.ALGORITHM_ORDER,
+            SshCapability.REKEY_CONFIG,
+            SshCapability.IP_VERSION_SELECT,
+        )) {
+            assertTrue(capability in probe.capabilities, "missing capability $capability")
+        }
+
+        suspend fun connectOnce(
+            config: SshConnectionConfig,
+            warnings: MutableList<PolicyWarning>? = null,
+        ): RusshTransport {
+            val transport = RusshTransport()
+            val received = async {
+                val sb = StringBuilder()
+                transport.incoming.first { data ->
+                    sb.append(data.decodeToString())
+                    sb.contains("SMOKE-OK")
+                }
+                sb.toString()
+            }
+            withTimeout(30_000) {
+                transport.connect(
+                    config,
+                    object : SshCallbacks {
+                        override suspend fun verifyHostKey(
+                            hostname: String,
+                            port: Int,
+                            key: HostKeyInfo,
+                        ): Boolean = true
+
+                        override suspend fun onPasswordNeeded(
+                            hostname: String,
+                            username: String,
+                        ): String = "smoke-pass"
+
+                        override suspend fun onAlgorithmPolicyWarning(warning: PolicyWarning) {
+                            warnings?.add(warning)
+                        }
+                    },
+                )
+            }
+            assertEquals(TransportState.Connected, transport.state.value)
+            withTimeout(15_000) { received.await() }
+            return transport
+        }
+
+        fun baseConfig() = SshConnectionConfig(
+            hostname = "127.0.0.1",
+            port = port!!,
+            username = "demo",
+        )
+
+        // 四 preset 各連一次（同時走 IP V4），斷言協商 kex 在預期集合。
+        val expectedKex = mapOf(
+            CryptoPolicyPreset.DEFAULT to setOf("mlkem768x25519-sha256"),
+            CryptoPolicyPreset.FUTURE to setOf("mlkem768x25519-sha256"),
+            CryptoPolicyPreset.FIPS to setOf(
+                "diffie-hellman-group14-sha256",
+                "diffie-hellman-group-exchange-sha256",
+                "ecdh-sha2-nistp256",
+            ),
+            CryptoPolicyPreset.LEGACY to setOf("mlkem768x25519-sha256"),
+        )
+        for ((preset, kexSet) in expectedKex) {
+            val warnings = mutableListOf<PolicyWarning>()
+            val transport = connectOnce(
+                baseConfig().copy(cryptoPolicy = preset, ipVersion = IpVersion.V4),
+                warnings,
+            )
+            val info = transport.connectionInfo.value
+            assertTrue(info != null, "preset $preset connectionInfo missing")
+            assertTrue(
+                info!!.kexAlgorithm in kexSet,
+                "preset $preset kex=${info.kexAlgorithm} not in $kexSet",
+            )
+            assertEquals("ssh-ed25519", info.hostKeyAlgorithm)
+            if (preset == CryptoPolicyPreset.LEGACY || preset == CryptoPolicyPreset.FIPS) {
+                assertTrue(warnings.isNotEmpty(), "preset $preset should warn")
+                assertTrue(info.policyWarnings.isNotEmpty(), "preset $preset info warnings")
+            }
+            println(
+                "RUSSH-SMOKE-PRESET-$preset-OK kex=${info.kexAlgorithm} " +
+                    "cipher=${info.cipherAlgorithm} mac=${info.macAlgorithm} warnings=${warnings.size}"
+            )
+            transport.close()
+        }
+
+        // Algorithm order 生效證據：kex 把 curve25519 排 mlkem 前、
+        // cipher 只給 aes128-ctr、mac 只給 hmac-sha2-256，
+        // 協商結果必須照順序（預設會選 mlkem + chacha20）。
+        val orderTransport = connectOnce(
+            baseConfig().copy(
+                algorithmOrder = AlgorithmOrder(
+                    kex = listOf("curve25519-sha256", "mlkem768x25519-sha256"),
+                    hostKey = listOf("ssh-ed25519"),
+                    cipher = listOf("aes128-ctr", "chacha20-poly1305@openssh.com"),
+                    mac = listOf("hmac-sha2-256"),
+                    compression = listOf("none"),
+                )
+            )
+        )
+        val orderInfo = orderTransport.connectionInfo.value!!
+        assertEquals("curve25519-sha256", orderInfo.kexAlgorithm)
+        assertEquals("aes128-ctr", orderInfo.cipherAlgorithm)
+        assertEquals("hmac-sha2-256", orderInfo.macAlgorithm)
+        assertEquals("none", orderInfo.compressionAlgorithm)
+        println(
+            "RUSSH-SMOKE-ALGO-ORDER-OK kex=${orderInfo.kexAlgorithm} " +
+                "cipher=${orderInfo.cipherAlgorithm} mac=${orderInfo.macAlgorithm}"
+        )
+        orderTransport.close()
+
+        // 未知演算法明確失敗，不默默忽略。
+        val badTransport = RusshTransport()
+        val badError = assertFailsWith<Exception> {
+            withTimeout(30_000) {
+                badTransport.connect(
+                    baseConfig().copy(
+                        algorithmOrder = AlgorithmOrder(kex = listOf("no-such-kex"))
+                    ),
+                    object : SshCallbacks {
+                        override suspend fun verifyHostKey(
+                            hostname: String,
+                            port: Int,
+                            key: HostKeyInfo,
+                        ): Boolean = true
+                    },
+                )
+            }
+        }
+        assertTrue(
+            badError.message?.contains("unknown kex algorithm") == true,
+            "unexpected error: ${badError.message}",
+        )
+        badTransport.close()
+        println("RUSSH-SMOKE-ALGO-UNKNOWN-OK")
+
+        // IP version 篩選證據：V6 對 127.0.0.1 明確失敗（不改族偷連 v4）。
+        val v6Transport = RusshTransport()
+        val v6Error = assertFailsWith<Exception> {
+            withTimeout(30_000) {
+                v6Transport.connect(
+                    baseConfig().copy(ipVersion = IpVersion.V6),
+                    object : SshCallbacks {
+                        override suspend fun verifyHostKey(
+                            hostname: String,
+                            port: Int,
+                            key: HostKeyInfo,
+                        ): Boolean = true
+                    },
+                )
+            }
+        }
+        assertTrue(
+            v6Error.message?.contains("no IPv6 address") == true,
+            "unexpected error: ${v6Error.message}",
+        )
+        v6Transport.close()
+        println("RUSSH-SMOKE-IPV4-OK (V4 connects, V6 filtered)")
+
+        // Rekey 小門檻：700ms 時間門檻 + 64KiB 資料門檻，
+        // 等過門檻後 echo 仍正常（rekey 不破壞連線）。
+        val rekeyTransport = connectOnce(
+            baseConfig().copy(rekeyAfterMs = 700, rekeyAfterBytes = 65_536)
+        )
+        val echo = async {
+            val sb = StringBuilder()
+            rekeyTransport.incoming.first { data ->
+                sb.append(data.decodeToString())
+                sb.contains("SMOKE-ECHO:after-rekey")
+            }
+            sb.toString()
+        }
+        kotlinx.coroutines.delay(1_800)
+        rekeyTransport.write("after-rekey\n".encodeToByteArray())
+        withTimeout(15_000) { echo.await() }
+        assertEquals(TransportState.Connected, rekeyTransport.state.value)
+        println("RUSSH-SMOKE-REKEY-OK kex=${rekeyTransport.connectionInfo.value?.kexAlgorithm}")
+        rekeyTransport.close()
+
+        println("RUSSH-SMOKE-BATCH2-OK")
     }
 
     private fun sshString(bytes: ByteArray): ByteArray {

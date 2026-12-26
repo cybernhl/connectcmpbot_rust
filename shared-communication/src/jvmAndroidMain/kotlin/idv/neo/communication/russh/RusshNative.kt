@@ -67,6 +67,15 @@ internal object RusshNative {
         heightPx: Int,
         keepaliveMs: Long,
         compression: Boolean,
+        cryptoPreset: String,
+        kexOrder: String,
+        hostKeyOrder: String,
+        cipherOrder: String,
+        macOrder: String,
+        compressionOrder: String,
+        rekeyAfterMs: Long,
+        rekeyAfterBytes: Long,
+        ipVersion: Int,
         callbacks: RusshNativeCallbacks,
     ): Long
 
@@ -121,12 +130,24 @@ internal class JniRusshNativeBridge : RusshNativeBridge {
         heightPx: Int,
         keepaliveMs: Long,
         compression: Boolean,
+        cryptoPreset: String,
+        kexOrder: String,
+        hostKeyOrder: String,
+        cipherOrder: String,
+        macOrder: String,
+        compressionOrder: String,
+        rekeyAfterMs: Long,
+        rekeyAfterBytes: Long,
+        ipVersion: Int,
         callbacks: RusshNativeCallbacks,
     ): Long {
         RusshNative.ensureLoaded()
         return RusshNative.connect(
             host, port, username, term, columns, rows,
-            widthPx, heightPx, keepaliveMs, compression, callbacks,
+            widthPx, heightPx, keepaliveMs, compression,
+            cryptoPreset, kexOrder, hostKeyOrder, cipherOrder,
+            macOrder, compressionOrder, rekeyAfterMs, rekeyAfterBytes,
+            ipVersion, callbacks,
         )
     }
 

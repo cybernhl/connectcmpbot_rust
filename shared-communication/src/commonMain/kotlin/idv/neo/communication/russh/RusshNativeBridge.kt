@@ -14,6 +14,11 @@ internal interface RusshNativeBridge {
      * 連線並開 PTY shell channel，阻塞到 SSH 認證與 channel 建立完成。
      * 失敗拋例外（訊息含 russh 錯誤）。資料與回呼在 Rust tokio
      * thread 上同步呼叫 [callbacks]。
+     *
+     * 批二 options：[cryptoPreset] "" = 不用 preset，否則
+     * DEFAULT/FUTURE/FIPS/LEGACY；*_order 逗號分隔演算法名，
+     * "" = 該類不指定；[rekeyAfterMs]/[rekeyAfterBytes] -1 = 預設、
+     * 0 = 停用門檻；[ipVersion] 0=AUTO、1=IPv4、2=IPv6。
      */
     fun connect(
         host: String,
@@ -26,6 +31,15 @@ internal interface RusshNativeBridge {
         heightPx: Int,
         keepaliveMs: Long,
         compression: Boolean,
+        cryptoPreset: String,
+        kexOrder: String,
+        hostKeyOrder: String,
+        cipherOrder: String,
+        macOrder: String,
+        compressionOrder: String,
+        rekeyAfterMs: Long,
+        rekeyAfterBytes: Long,
+        ipVersion: Int,
         callbacks: RusshNativeCallbacks,
     ): Long
 

@@ -11,18 +11,24 @@ object SshEngineCapabilities {
      * russh 目前範圍：認證三件套 + shell/PTY + keepalive + 壓縮，
      * 加 channel 模型（批一地基，0.0.Y）：多 channel 與
      * exec/subsystem/env/signal，request 等 server reply、被拒拋例外
-     * （signal 協定上無 reply，只保證送出）。
+     * （signal 協定上無 reply，只保證送出）；加批二便宜項（0.0.Z）：
+     * crypto preset 對照表（FIPS 只清單符合、非認證）、演算法順序、
+     * rekey 門檻、IP version 位址族選擇。
      */
     val RUSSH: Set<SshCapability> = setOf(
+        SshCapability.IP_VERSION_SELECT,
         SshCapability.AUTH_PASSWORD,
         SshCapability.AUTH_PUBLICKEY,
         SshCapability.AUTH_KEYBOARD_INTERACTIVE,
+        SshCapability.CRYPTO_POLICY_PRESET,
+        SshCapability.ALGORITHM_ORDER,
         SshCapability.CHANNEL_EXEC,
         SshCapability.CHANNEL_SUBSYSTEM,
         SshCapability.CHANNEL_ENV,
         SshCapability.CHANNEL_SIGNAL,
         SshCapability.COMPRESSION,
         SshCapability.KEEPALIVE_CONFIG,
+        SshCapability.REKEY_CONFIG,
         SshCapability.MULTI_CHANNEL,
     )
 

@@ -70,7 +70,21 @@ class IosRusshSmokeTest {
         var hostKeyVerified = false
         withTimeout(30_000) {
             transport.connect(
-                SshConnectionConfig(hostname = "127.0.0.1", port = port!!, username = "demo"),
+                // 批二：preset + algorithm order + IP V4 + rekey 走 C ABI 新參數。
+                SshConnectionConfig(
+                    base = ConnectionConfig(
+                        protocol = CommunicationProtocol.SSH,
+                        hostname = "127.0.0.1",
+                        port = port!!,
+                        username = "demo",
+                    ),
+                    ipVersion = IpVersion.V4,
+                    rekeyAfterMs = 3_600_000,
+                    cryptoPolicy = CryptoPolicyPreset.FUTURE,
+                    algorithmOrder = AlgorithmOrder(
+                        kex = listOf("mlkem768x25519-sha256"),
+                    ),
+                ),
                 object : SshCallbacks {
                     override suspend fun verifyHostKey(
                         hostname: String,
@@ -96,6 +110,8 @@ class IosRusshSmokeTest {
         val text = withTimeout(15_000) { received.await() }
         assertTrue(text.contains("SMOKE-OK"), "banner missing: $text")
         assertTrue(text.contains("SMOKE-ECHO:hello-ios"), "echo missing: $text")
+        assertEquals("mlkem768x25519-sha256", transport.connectionInfo.value?.kexAlgorithm)
+        println("IOS-RUSSH-BATCH2-OK kex=${transport.connectionInfo.value?.kexAlgorithm}")
         println("IOS-RUSSH-SMOKE-OK: ${text.replace("\r", "\\r").replace("\n", "\\n")}")
         transport.close()
     }

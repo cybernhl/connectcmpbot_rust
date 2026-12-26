@@ -16,7 +16,12 @@
 //! Scope: connect + host-key verify + password / publickey (external
 //! signer) / keyboard-interactive auth + PTY shell channel + resize +
 //! close, plus the session+channel model (批一地基): extra channels
-//! with PTY/shell/exec/subsystem/env/signal requests. Channel requests
+//! with PTY/shell/exec/subsystem/env/signal requests, plus 批二
+//! connect options: crypto policy preset (cbssh preset names mapped to
+//! russh `Preferred` lists; FIPS is algorithm-list conformance only,
+//! not a validated FIPS module), per-category algorithm order, rekey
+//! limits (`client::Config.limits`), and IP version selection
+//! (resolve, filter by address family, `connect_stream`). Channel requests
 //! wait for the server's success/failure reply (russh only enqueues the
 //! request; the reply arrives as ChannelMsg::Success/Failure on the
 //! read half, correlated FIFO here) and report rejection as an error,
@@ -411,13 +416,19 @@ impl client::Handler for Handler {
         names: &russh::Names,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        // Name 型別無 Display，用 Debug 形狀（演算法名）。
+        // 回報乾淨的演算法名（SSH name-list 形狀），讓 Kotlin 側能斷言
+        // preset / algorithm order 的協商結果。
+        let compression = match names.client_compression {
+            russh::compression::Compression::None => "none",
+            russh::compression::Compression::Zlib => "zlib",
+            russh::compression::Compression::ZlibOpenSSH => "zlib@openssh.com",
+        };
         self.callbacks.on_connection_info(
-            &format!("{:?}", names.kex),
+            names.kex.as_ref(),
             &names.key.to_string(),
-            &format!("{:?}", names.client_cipher),
-            &format!("{:?}", names.client_mac),
-            &format!("{:?}", names.client_compression),
+            names.client_cipher.as_ref(),
+            names.client_mac.as_ref(),
+            compression,
         );
         Ok(())
     }
@@ -497,6 +508,435 @@ struct ConnectParams {
     height_px: u32,
     keepalive_ms: i64,
     compression: bool,
+    /// 批二：cbssh preset 名稱（"" = 不用 preset，DEFAULT/FUTURE/FIPS/LEGACY）。
+    crypto_preset: String,
+    /// 批二：使用者指定演算法順序，逗號分隔；"" = 該類不指定
+    /// （用 preset 或 russh 預設）。非空時整類取代 preset 該類清單。
+    kex_order: String,
+    host_key_order: String,
+    cipher_order: String,
+    mac_order: String,
+    compression_order: String,
+    /// 批二 rekey：-1 = russh 預設（3600s / 1GiB），0 = 停用該門檻
+    /// （時間用極大值、資料量用 russh 上限 1GiB 近似，russh 無真停用）。
+    rekey_after_ms: i64,
+    rekey_after_bytes: i64,
+    /// 批二 IP version：0 = AUTO，1 = IPv4 only，2 = IPv6 only。
+    ip_version: i32,
+}
+
+// ---------------------------------------------------------------------------
+// 批二：crypto preset 對照表 + algorithm order + rekey
+//
+// preset 名稱對齊 cbssh（DEFAULT/FUTURE/FIPS/LEGACY），清單是 russh
+// Preferred 形狀的對照映射，只列本 crate 編入的演算法（Cargo.toml
+// features：mlkem/mlkem-nistp/dh/ecdh/aes-ctr/aes-gcm/hash-sha1；
+// 無 sntrup、3des、aes-cbc、ed448，LEGACY 也變不出來，文件註明）。
+// FIPS 只是演算法清單符合 FIPS 核准名單（ML-KEM 為 FIPS 203、
+// Ed25519 為 FIPS 186-5），不是 FIPS 認證模組，不宣稱認證。
+// ---------------------------------------------------------------------------
+
+struct PresetLists {
+    kex: &'static [&'static str],
+    host_key: &'static [&'static str],
+    cipher: &'static [&'static str],
+    mac: &'static [&'static str],
+}
+
+const PRESET_DEFAULT: PresetLists = PresetLists {
+    kex: &[
+        "mlkem768x25519-sha256",
+        "mlkem768nistp256-sha256",
+        "mlkem1024nistp384-sha384",
+        "curve25519-sha256",
+        "curve25519-sha256@libssh.org",
+        "ecdh-sha2-nistp256",
+        "ecdh-sha2-nistp384",
+        "ecdh-sha2-nistp521",
+        "diffie-hellman-group-exchange-sha256",
+        "diffie-hellman-group14-sha256",
+        "diffie-hellman-group16-sha512",
+        "diffie-hellman-group18-sha512",
+    ],
+    host_key: &[
+        "ssh-mldsa44-ed25519",
+        "ssh-mldsa87-p384",
+        "ssh-ed25519",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "rsa-sha2-512",
+        "rsa-sha2-256",
+    ],
+    cipher: &[
+        "chacha20-poly1305@openssh.com",
+        "aes256-gcm@openssh.com",
+        "aes128-gcm@openssh.com",
+        "aes256-ctr",
+        "aes192-ctr",
+        "aes128-ctr",
+    ],
+    mac: &[
+        "hmac-sha2-512-etm@openssh.com",
+        "hmac-sha2-256-etm@openssh.com",
+        "hmac-sha2-512",
+        "hmac-sha2-256",
+    ],
+};
+
+/// FUTURE：只收後量子混合 kex + 256-bit cipher（對齊 cbssh 語意：
+/// 要求 PQ hybrid、較強金鑰；古典 host key 仍可接受）。
+const PRESET_FUTURE: PresetLists = PresetLists {
+    kex: &[
+        "mlkem768x25519-sha256",
+        "mlkem768nistp256-sha256",
+        "mlkem1024nistp384-sha384",
+    ],
+    host_key: &[
+        "ssh-mldsa44-ed25519",
+        "ssh-mldsa87-p384",
+        "ssh-ed25519",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "rsa-sha2-512",
+    ],
+    cipher: &[
+        "chacha20-poly1305@openssh.com",
+        "aes256-gcm@openssh.com",
+        "aes256-ctr",
+    ],
+    mac: &[
+        "hmac-sha2-512-etm@openssh.com",
+        "hmac-sha2-256-etm@openssh.com",
+    ],
+};
+
+/// FIPS：只列 FIPS 核准演算法名（清單符合，非認證模組）；
+/// curve25519/chacha20 不在名單內。
+const PRESET_FIPS: PresetLists = PresetLists {
+    kex: &[
+        "mlkem768nistp256-sha256",
+        "mlkem1024nistp384-sha384",
+        "ecdh-sha2-nistp256",
+        "ecdh-sha2-nistp384",
+        "ecdh-sha2-nistp521",
+        "diffie-hellman-group14-sha256",
+        "diffie-hellman-group16-sha512",
+        "diffie-hellman-group18-sha512",
+        "diffie-hellman-group-exchange-sha256",
+    ],
+    host_key: &[
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "rsa-sha2-512",
+        "rsa-sha2-256",
+        "ssh-ed25519",
+    ],
+    cipher: &[
+        "aes256-gcm@openssh.com",
+        "aes128-gcm@openssh.com",
+        "aes256-ctr",
+        "aes192-ctr",
+        "aes128-ctr",
+    ],
+    mac: &[
+        "hmac-sha2-512-etm@openssh.com",
+        "hmac-sha2-256-etm@openssh.com",
+        "hmac-sha2-512",
+        "hmac-sha2-256",
+    ],
+};
+
+/// LEGACY：DEFAULT 之外加回 SHA-1 kex/host key/MAC（本 crate 編入
+/// 範圍內；3des/aes-cbc 未編入，不在清單）。Kotlin 側發 policy warning。
+const PRESET_LEGACY: PresetLists = PresetLists {
+    kex: &[
+        "mlkem768x25519-sha256",
+        "mlkem768nistp256-sha256",
+        "mlkem1024nistp384-sha384",
+        "curve25519-sha256",
+        "curve25519-sha256@libssh.org",
+        "ecdh-sha2-nistp256",
+        "ecdh-sha2-nistp384",
+        "ecdh-sha2-nistp521",
+        "diffie-hellman-group-exchange-sha256",
+        "diffie-hellman-group14-sha256",
+        "diffie-hellman-group16-sha512",
+        "diffie-hellman-group18-sha512",
+        "diffie-hellman-group14-sha1",
+        "diffie-hellman-group-exchange-sha1",
+        "diffie-hellman-group1-sha1",
+    ],
+    host_key: &[
+        "ssh-mldsa44-ed25519",
+        "ssh-mldsa87-p384",
+        "ssh-ed25519",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "rsa-sha2-512",
+        "rsa-sha2-256",
+        "ssh-rsa",
+    ],
+    cipher: PRESET_DEFAULT.cipher,
+    mac: &[
+        "hmac-sha2-512-etm@openssh.com",
+        "hmac-sha2-256-etm@openssh.com",
+        "hmac-sha2-512",
+        "hmac-sha2-256",
+        "hmac-sha1-etm@openssh.com",
+        "hmac-sha1",
+    ],
+};
+
+fn preset_lists(name: &str) -> Result<Option<&'static PresetLists>, BoxError> {
+    match name {
+        "" => Ok(None),
+        "DEFAULT" => Ok(Some(&PRESET_DEFAULT)),
+        "FUTURE" => Ok(Some(&PRESET_FUTURE)),
+        "FIPS" => Ok(Some(&PRESET_FIPS)),
+        "LEGACY" => Ok(Some(&PRESET_LEGACY)),
+        other => Err(format!(
+            "russh crypto preset: unknown preset '{other}' (expected DEFAULT/FUTURE/FIPS/LEGACY)"
+        )
+        .into()),
+    }
+}
+
+/// 逗號分隔清單解析：trim、去空、去重保序。
+fn parse_name_list(csv: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    for name in csv.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+fn unknown_algo(category: &str, name: &str) -> BoxError {
+    format!(
+        "russh algorithm order: unknown {category} algorithm '{name}' \
+         (not supported or not compiled into russh-ffi)"
+    )
+    .into()
+}
+
+fn parse_kex(names: &[&str]) -> Result<Vec<russh::kex::Name>, BoxError> {
+    let mut out = Vec::new();
+    for name in names {
+        if *name == "none" {
+            return Err("russh algorithm order: kex 'none' is not allowed".into());
+        }
+        out.push(
+            russh::kex::Name::try_from(*name).map_err(|_| unknown_algo("kex", name))?,
+        );
+    }
+    // ext-info / strict-kex 擴充名不是真 kex，但拿掉會失去
+    // server-sig-algs 與 strict kex 保護；使用者清單後自動補上。
+    for ext in [
+        russh::kex::EXTENSION_SUPPORT_AS_CLIENT,
+        russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+    ] {
+        if !out.contains(&ext) {
+            out.push(ext);
+        }
+    }
+    Ok(out)
+}
+
+/// host key 白名單：Algorithm::from_str 對未知名稱回 Other，
+/// 不先擋會變成協商默默失敗；cert 名稱留批四（HOSTKEY_CERTIFICATE）。
+const KNOWN_HOST_KEY_ALGOS: &[&str] = &[
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "rsa-sha2-256",
+    "rsa-sha2-512",
+    "ssh-rsa",
+    "ssh-mldsa44-ed25519",
+    "ssh-mldsa87-p384",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+];
+
+fn parse_host_key(names: &[&str]) -> Result<Vec<russh::keys::Algorithm>, BoxError> {
+    use std::str::FromStr;
+    let mut out = Vec::new();
+    for name in names {
+        if name.ends_with("-cert-v01@openssh.com") {
+            return Err(format!(
+                "russh algorithm order: host key certificate algorithm '{name}' \
+                 is not exposed yet (HOSTKEY_CERTIFICATE)"
+            )
+            .into());
+        }
+        if !KNOWN_HOST_KEY_ALGOS.contains(name) {
+            return Err(unknown_algo("host key", name));
+        }
+        out.push(
+            russh::keys::Algorithm::from_str(name)
+                .map_err(|_| unknown_algo("host key", name))?,
+        );
+    }
+    Ok(out)
+}
+
+fn parse_cipher(names: &[&str]) -> Result<Vec<russh::cipher::Name>, BoxError> {
+    let mut out = Vec::new();
+    for name in names {
+        if *name == "none" || *name == "clear" {
+            return Err(format!(
+                "russh algorithm order: cipher '{name}' (no encryption) is not allowed"
+            )
+            .into());
+        }
+        out.push(
+            russh::cipher::Name::try_from(*name).map_err(|_| unknown_algo("cipher", name))?,
+        );
+    }
+    Ok(out)
+}
+
+fn parse_mac(names: &[&str]) -> Result<Vec<russh::mac::Name>, BoxError> {
+    let mut out = Vec::new();
+    for name in names {
+        if *name == "none" {
+            return Err("russh algorithm order: mac 'none' is not allowed".into());
+        }
+        out.push(
+            russh::mac::Name::try_from(*name).map_err(|_| unknown_algo("mac", name))?,
+        );
+    }
+    Ok(out)
+}
+
+fn parse_compression(names: &[&str]) -> Result<Vec<russh::compression::Name>, BoxError> {
+    let mut out = Vec::new();
+    for name in names {
+        out.push(
+            russh::compression::Name::try_from(*name)
+                .map_err(|_| unknown_algo("compression", name))?,
+        );
+    }
+    Ok(out)
+}
+
+/// 把 preset + algorithm order + compression 開關 + rekey 套進
+/// russh client Config。優先序：preset 先鋪底，使用者 order
+/// 非空的類別整類取代；compression order 非空時壓過 compression
+/// 布林開關（true = zlib@openssh.com,zlib,none；false = none only）。
+fn apply_connect_options(
+    config: &mut client::Config,
+    params: &ConnectParams,
+) -> Result<(), BoxError> {
+    use std::borrow::Cow;
+    if let Some(preset) = preset_lists(&params.crypto_preset)? {
+        config.preferred.kex = Cow::Owned(parse_kex(preset.kex)?);
+        config.preferred.key = Cow::Owned(parse_host_key(preset.host_key)?);
+        config.preferred.cipher = Cow::Owned(parse_cipher(preset.cipher)?);
+        config.preferred.mac = Cow::Owned(parse_mac(preset.mac)?);
+    }
+    let kex = parse_name_list(&params.kex_order);
+    if !kex.is_empty() {
+        config.preferred.kex = Cow::Owned(parse_kex(&kex)?);
+    }
+    let host_key = parse_name_list(&params.host_key_order);
+    if !host_key.is_empty() {
+        config.preferred.key = Cow::Owned(parse_host_key(&host_key)?);
+    }
+    let cipher = parse_name_list(&params.cipher_order);
+    if !cipher.is_empty() {
+        config.preferred.cipher = Cow::Owned(parse_cipher(&cipher)?);
+    }
+    let mac = parse_name_list(&params.mac_order);
+    if !mac.is_empty() {
+        config.preferred.mac = Cow::Owned(parse_mac(&mac)?);
+    }
+    let compression = parse_name_list(&params.compression_order);
+    if !compression.is_empty() {
+        config.preferred.compression = Cow::Owned(parse_compression(&compression)?);
+    } else if params.compression {
+        config.preferred.compression = Cow::Owned(vec![
+            russh::compression::ZLIB_LEGACY,
+            russh::compression::ZLIB,
+            russh::compression::NONE,
+        ]);
+    } else {
+        config.preferred.compression = Cow::Owned(vec![russh::compression::NONE]);
+    }
+
+    // Rekey（russh Limits）：直接寫欄位，不走 Limits::new 的 assert
+    // （跨 FFI 不可 panic）；資料量 clamp 到 russh 上限 1GiB，
+    // Kotlin 層已先擋超過上限的值並拋錯，這裡是防禦性 clamp。
+    if params.rekey_after_ms >= 0 {
+        config.limits.rekey_time_limit = if params.rekey_after_ms == 0 {
+            // 停用近似：russh 無「永不 rekey」，用約 10 年。
+            Duration::from_secs(10 * 365 * 24 * 3600)
+        } else {
+            Duration::from_millis(params.rekey_after_ms as u64)
+        };
+    }
+    if params.rekey_after_bytes >= 0 {
+        let limit = if params.rekey_after_bytes == 0 {
+            1usize << 30
+        } else {
+            (params.rekey_after_bytes as usize).min(1usize << 30)
+        };
+        config.limits.rekey_read_limit = limit;
+        config.limits.rekey_write_limit = limit;
+    }
+    Ok(())
+}
+
+/// IP version 選擇：解析 host、依位址族篩選、逐一試 TCP 連線，
+/// 成功後交 connect_stream。篩完沒位址明確報錯，不默默改族。
+async fn connect_tcp(params: &ConnectParams) -> Result<tokio::net::TcpStream, BoxError> {
+    let resolved: Vec<std::net::SocketAddr> =
+        tokio::net::lookup_host((params.host.as_str(), params.port))
+            .await
+            .map_err(|e| format!("russh resolve {}:{} failed: {e}", params.host, params.port))?
+            .collect();
+    let mut addrs: Vec<std::net::SocketAddr> = Vec::new();
+    for addr in resolved {
+        let keep = match params.ip_version {
+            1 => addr.is_ipv4(),
+            2 => addr.is_ipv6(),
+            _ => true,
+        };
+        if keep && !addrs.contains(&addr) {
+            addrs.push(addr);
+        }
+    }
+    if addrs.is_empty() {
+        let family = match params.ip_version {
+            1 => "IPv4",
+            2 => "IPv6",
+            _ => "IP",
+        };
+        return Err(format!(
+            "russh connect {}:{}: no {family} address for host (ipVersion filter)",
+            params.host, params.port
+        )
+        .into());
+    }
+    let mut last_err: Option<std::io::Error> = None;
+    for addr in &addrs {
+        match tokio::net::TcpStream::connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(format!(
+        "russh connect {}:{} failed for all {} address(es): {}",
+        params.host,
+        params.port,
+        addrs.len(),
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    )
+    .into())
 }
 
 async fn connect_async(
@@ -509,24 +949,17 @@ async fn connect_async(
     if params.keepalive_ms > 0 {
         config.keepalive_interval = Some(Duration::from_millis(params.keepalive_ms as u64));
     }
-    if params.compression {
-        config.preferred.compression = std::borrow::Cow::Owned(vec![
-            russh::compression::ZLIB_LEGACY,
-            russh::compression::ZLIB,
-            russh::compression::NONE,
-        ]);
-    }
+    // 批二：preset / algorithm order / compression / rekey。
+    apply_connect_options(&mut config, params)?;
     let handler = Handler {
         callbacks: callbacks.clone(),
         hostname: params.host.clone(),
         port: params.port,
     };
-    let mut session = client::connect(
-        Arc::new(config),
-        (params.host.as_str(), params.port),
-        handler,
-    )
-    .await?;
+    // 批二 IP version：自行解析+篩位址族後 connect_stream；
+    // host key 驗證仍用原始 hostname（handler 內），不換成 IP。
+    let socket = connect_tcp(params).await?;
+    let mut session = client::connect_stream(Arc::new(config), socket, handler).await?;
 
     // Auth: none probe -> publickey (external signer) -> password ->
     // keyboard-interactive. Remaining methods gate each attempt.
@@ -705,6 +1138,15 @@ pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_connect(
     height_px: jint,
     keepalive_ms: jlong,
     compression: jboolean,
+    crypto_preset: JString,
+    kex_order: JString,
+    host_key_order: JString,
+    cipher_order: JString,
+    mac_order: JString,
+    compression_order: JString,
+    rekey_after_ms: jlong,
+    rekey_after_bytes: jlong,
+    ip_version: jint,
     callbacks_obj: JObject,
 ) -> jlong {
     let params = ConnectParams {
@@ -718,6 +1160,15 @@ pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_connect(
         height_px: height_px.max(0) as u32,
         keepalive_ms,
         compression: compression != 0,
+        crypto_preset: jstring(&mut env, &crypto_preset),
+        kex_order: jstring(&mut env, &kex_order),
+        host_key_order: jstring(&mut env, &host_key_order),
+        cipher_order: jstring(&mut env, &cipher_order),
+        mac_order: jstring(&mut env, &mac_order),
+        compression_order: jstring(&mut env, &compression_order),
+        rekey_after_ms,
+        rekey_after_bytes,
+        ip_version,
     };
     let vm = match env.get_java_vm() {
         Ok(vm) => vm,
@@ -1660,6 +2111,15 @@ pub unsafe extern "C" fn cb_russh_connect(
     height_px: i32,
     keepalive_ms: i64,
     compression: i32,
+    crypto_preset: *const c_char,
+    kex_order: *const c_char,
+    host_key_order: *const c_char,
+    cipher_order: *const c_char,
+    mac_order: *const c_char,
+    compression_order: *const c_char,
+    rekey_after_ms: i64,
+    rekey_after_bytes: i64,
+    ip_version: i32,
     callbacks: *const CbRusshCallbacks,
     user: *mut c_void,
     err_buf: *mut c_char,
@@ -1676,6 +2136,15 @@ pub unsafe extern "C" fn cb_russh_connect(
         height_px: height_px.max(0) as u32,
         keepalive_ms,
         compression: compression != 0,
+        crypto_preset: c_string(crypto_preset),
+        kex_order: c_string(kex_order),
+        host_key_order: c_string(host_key_order),
+        cipher_order: c_string(cipher_order),
+        mac_order: c_string(mac_order),
+        compression_order: c_string(compression_order),
+        rekey_after_ms,
+        rekey_after_bytes,
+        ip_version,
     };
     if callbacks.is_null() {
         write_err(err_buf, err_cap, "cb_russh_connect: callbacks is null");
@@ -1973,6 +2442,152 @@ pub extern "C" fn cb_russh_channel_eof(channel_id: i64) {
 #[no_mangle]
 pub extern "C" fn cb_russh_channel_close(channel_id: i64) {
     channel_close(channel_id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params() -> ConnectParams {
+        ConnectParams {
+            host: "127.0.0.1".into(),
+            port: 22,
+            username: "demo".into(),
+            term: "xterm".into(),
+            columns: 80,
+            rows: 24,
+            width_px: 0,
+            height_px: 0,
+            keepalive_ms: 0,
+            compression: false,
+            crypto_preset: String::new(),
+            kex_order: String::new(),
+            host_key_order: String::new(),
+            cipher_order: String::new(),
+            mac_order: String::new(),
+            compression_order: String::new(),
+            rekey_after_ms: -1,
+            rekey_after_bytes: -1,
+            ip_version: 0,
+        }
+    }
+
+    fn kex_names(config: &client::Config) -> Vec<&str> {
+        config.preferred.kex.iter().map(|n| n.as_ref()).collect()
+    }
+
+    #[test]
+    fn presets_parse_and_future_is_pq_only() {
+        for preset in ["DEFAULT", "FUTURE", "FIPS", "LEGACY"] {
+            let mut config = client::Config::default();
+            let mut p = params();
+            p.crypto_preset = preset.into();
+            apply_connect_options(&mut config, &p)
+                .unwrap_or_else(|e| panic!("preset {preset} failed: {e}"));
+            assert!(!config.preferred.kex.is_empty());
+            assert!(!config.preferred.key.is_empty());
+            assert!(!config.preferred.cipher.is_empty());
+            assert!(!config.preferred.mac.is_empty());
+        }
+        let mut config = client::Config::default();
+        let mut p = params();
+        p.crypto_preset = "FUTURE".into();
+        apply_connect_options(&mut config, &p).unwrap();
+        let real_kex: Vec<&str> = kex_names(&config)
+            .into_iter()
+            .filter(|n| !n.starts_with("ext-info") && !n.starts_with("kex-strict"))
+            .collect();
+        assert!(real_kex.iter().all(|n| n.starts_with("mlkem")), "{real_kex:?}");
+        // FIPS 清單不得含 curve25519 / chacha20。
+        let mut config = client::Config::default();
+        p.crypto_preset = "FIPS".into();
+        apply_connect_options(&mut config, &p).unwrap();
+        assert!(!kex_names(&config).iter().any(|n| n.contains("curve25519")));
+        assert!(!config
+            .preferred
+            .cipher
+            .iter()
+            .any(|n| n.as_ref().contains("chacha20")));
+    }
+
+    #[test]
+    fn algorithm_order_overrides_preset_category() {
+        let mut config = client::Config::default();
+        let mut p = params();
+        p.crypto_preset = "DEFAULT".into();
+        p.kex_order = "curve25519-sha256, mlkem768x25519-sha256".into();
+        p.cipher_order = "aes128-ctr".into();
+        apply_connect_options(&mut config, &p).unwrap();
+        assert_eq!(kex_names(&config)[0], "curve25519-sha256");
+        assert_eq!(config.preferred.cipher.len(), 1);
+        assert_eq!(config.preferred.cipher[0].as_ref(), "aes128-ctr");
+        // 未指定的類別保留 preset。
+        assert!(config.preferred.mac.len() > 1);
+        // strict-kex 擴充名自動補上。
+        assert!(kex_names(&config).contains(&"kex-strict-c-v00@openssh.com"));
+    }
+
+    #[test]
+    fn unknown_and_forbidden_algorithms_error() {
+        let mut config = client::Config::default();
+        let mut p = params();
+        p.kex_order = "no-such-kex".into();
+        let err = apply_connect_options(&mut config, &p).unwrap_err().to_string();
+        assert!(err.contains("unknown kex algorithm 'no-such-kex'"), "{err}");
+
+        let mut config = client::Config::default();
+        p.kex_order = String::new();
+        p.cipher_order = "none".into();
+        assert!(apply_connect_options(&mut config, &p).is_err());
+
+        let mut config = client::Config::default();
+        p.cipher_order = String::new();
+        p.host_key_order = "ssh-ed25519-cert-v01@openssh.com".into();
+        let err = apply_connect_options(&mut config, &p).unwrap_err().to_string();
+        assert!(err.contains("HOSTKEY_CERTIFICATE"), "{err}");
+
+        let mut config = client::Config::default();
+        p.host_key_order = String::new();
+        p.crypto_preset = "BOGUS".into();
+        assert!(apply_connect_options(&mut config, &p).is_err());
+    }
+
+    #[test]
+    fn rekey_limits_apply_and_clamp() {
+        let mut config = client::Config::default();
+        let mut p = params();
+        p.rekey_after_ms = 700;
+        p.rekey_after_bytes = 65_536;
+        apply_connect_options(&mut config, &p).unwrap();
+        assert_eq!(config.limits.rekey_time_limit, Duration::from_millis(700));
+        assert_eq!(config.limits.rekey_read_limit, 65_536);
+        assert_eq!(config.limits.rekey_write_limit, 65_536);
+
+        // 超過 russh 上限 clamp，不 panic；0 = 停用近似。
+        let mut config = client::Config::default();
+        p.rekey_after_ms = 0;
+        p.rekey_after_bytes = i64::MAX;
+        apply_connect_options(&mut config, &p).unwrap();
+        assert_eq!(config.limits.rekey_read_limit, 1usize << 30);
+        assert!(config.limits.rekey_time_limit > Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn compression_order_beats_boolean() {
+        let mut config = client::Config::default();
+        let mut p = params();
+        p.compression = true;
+        p.compression_order = "none".into();
+        apply_connect_options(&mut config, &p).unwrap();
+        assert_eq!(config.preferred.compression.len(), 1);
+        assert_eq!(config.preferred.compression[0].as_ref(), "none");
+
+        let mut config = client::Config::default();
+        p.compression_order = String::new();
+        p.compression = false;
+        apply_connect_options(&mut config, &p).unwrap();
+        assert_eq!(config.preferred.compression[0].as_ref(), "none");
+    }
 }
 
 // Keep JClass referenced for future static entry points.

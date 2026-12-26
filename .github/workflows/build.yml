@@ -106,6 +106,7 @@ jobs:
           grep -E "(RUSSH|CBSSH)-SMOKE-[A-Z-]+-OK|DESKTOP-[A-Z-]+-OK|HOSTKEY-VERIFIER-[A-Z-]+-OK|CBSSH-SMOKE-INFO|SMOKE-DEBUG|russh-ffi:|FAILED|tests completed" /tmp/build.log | head -40 | while IFS= read -r line; do echo "::notice::$line"; done
           if [ $RC -eq 0 ]; then grep -q "CBSSH-SMOKE-JUMP-OK" /tmp/build.log || { echo "::error::cbssh jump smoke 未執行（缺 JUMP-OK）"; exit 1; }; fi
           if [ $RC -eq 0 ]; then grep -q "RUSSH-SMOKE-CHANNEL-OK" /tmp/build.log || { echo "::error::russh channel smoke 未執行（缺 RUSSH-SMOKE-CHANNEL-OK）"; exit 1; }; fi
+          if [ $RC -eq 0 ]; then grep -q "RUSSH-SMOKE-BATCH2-OK" /tmp/build.log || { echo "::error::russh batch2 smoke 未執行（缺 RUSSH-SMOKE-BATCH2-OK）"; exit 1; }; fi
           if [ $RC -eq 0 ]; then grep -q "DESKTOP-TERMLIB-TEST-OK" /tmp/build.log || { echo "::error::Desktop termlib JVM 測試未執行（缺 DESKTOP-TERMLIB-TEST-OK）"; exit 1; }; fi
           if [ $RC -eq 0 ]; then grep -q "DESKTOP-CONNECT-TEST-OK" /tmp/build.log || { echo "::error::Desktop UI 連線路徑測試未執行（缺 DESKTOP-CONNECT-TEST-OK）"; exit 1; }; fi
           if [ $RC -eq 0 ]; then grep -q "DESKTOP-CONNECT-ERROR-OK" /tmp/build.log || { echo "::error::Desktop 連線錯誤顯示測試未執行（缺 DESKTOP-CONNECT-ERROR-OK）"; exit 1; }; fi
@@ -258,7 +259,7 @@ jobs:
           trap "kill $SERVER_PID $SERVER2_PID || true" EXIT
           for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log && break; sleep 1; done
           RUSSH_SMOKE_PORT=2222 RUSSH_SMOKE_PORT2=2223 ./gradlew :shared-communication:jvmTest -PrusshNativePrebuiltDir=$GITHUB_WORKSPACE/prebuilt -PrusshNativeRequired=${{ matrix.required }} --console=plain --stacktrace 2>&1 | tee /tmp/test.log
-          grep -E "RUSSH-SMOKE-(PASSWORD|PUBLICKEY|CHANNEL)-OK" /tmp/test.log && grep -E "CBSSH-SMOKE-(PASSWORD|JUMP)-OK" /tmp/test.log
+          grep -E "RUSSH-SMOKE-(PASSWORD|PUBLICKEY|CHANNEL|BATCH2)-OK" /tmp/test.log && grep -E "CBSSH-SMOKE-(PASSWORD|JUMP)-OK" /tmp/test.log
           # Desktop libvterm JNI：cross 產出的 dylib 在真 macOS runner 載入跑終端機測試
           ./gradlew :shared:jvmTest -PcbTermNativePrebuiltDir=$GITHUB_WORKSPACE/prebuilt-cbterm -PcbTermNativeRequired=${{ matrix.required }} --console=plain --stacktrace 2>&1 | tee /tmp/test-cbterm.log
           grep -q "DESKTOP-TERMLIB-TEST-OK" /tmp/test-cbterm.log || { echo "::error::macOS cb_term dylib 載入測試未執行（缺 DESKTOP-TERMLIB-TEST-OK）"; exit 1; }
@@ -284,6 +285,7 @@ jobs:
             if (-not (Select-String -Path test.log -Pattern "CBSSH-SMOKE-PASSWORD-OK" -Quiet)) { Write-Host "::error::windows smoke 未見 CBSSH PASSWORD-OK"; exit 1 }
             if (-not (Select-String -Path test.log -Pattern "CBSSH-SMOKE-JUMP-OK" -Quiet)) { Write-Host "::error::windows smoke 未見 CBSSH JUMP-OK"; exit 1 }
             if (-not (Select-String -Path test.log -Pattern "RUSSH-SMOKE-CHANNEL-OK" -Quiet)) { Write-Host "::error::windows smoke 未見 RUSSH CHANNEL-OK"; exit 1 }
+            if (-not (Select-String -Path test.log -Pattern "RUSSH-SMOKE-BATCH2-OK" -Quiet)) { Write-Host "::error::windows smoke 未見 RUSSH BATCH2-OK"; exit 1 }
             Write-Host "::notice::windows cross dll smoke OK"
             # Desktop libvterm JNI：mingw cross 產出的 dll 在真 Windows runner 載入跑終端機測試
             .\gradlew.bat :shared:jvmTest "-PcbTermNativePrebuiltDir=$env:GITHUB_WORKSPACE/prebuilt-cbterm" "-PcbTermNativeRequired=${{ matrix.required }}" --console=plain --stacktrace 2>&1 | Tee-Object -FilePath test-cbterm.log
@@ -482,7 +484,7 @@ jobs:
             | head -30 | while IFS= read -r line; do echo "::notice::$line"; done
           find shared/build/test-results shared-communication/build/test-results -type f 2>/dev/null | head -20
           if [ $RC -eq 0 ]; then
-            for marker in IOS-CAPABILITIES-OK IOS-CBSSH-UNSUPPORTED-OK IOS-RUSSH-SMOKE-OK IOS-RUSSH-CHANNEL-OK IOS-LIBVTERM-TEST-OK; do
+            for marker in IOS-CAPABILITIES-OK IOS-CBSSH-UNSUPPORTED-OK IOS-RUSSH-SMOKE-OK IOS-RUSSH-BATCH2-OK IOS-RUSSH-CHANNEL-OK IOS-LIBVTERM-TEST-OK; do
               grep -rq "$marker" /tmp/ios-build.log shared/build/test-results \
                 shared-communication/build/test-results 2>/dev/null \
                 || { echo "::error::iOS marker 缺失: $marker（測試未執行或被跳過）"; exit 1; }
