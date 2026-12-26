@@ -144,13 +144,10 @@ class AndroidEngineInstrumentedTest {
         assertEquals(SshPlatform.ANDROID, extAgentError.platform)
         println("ANDROID-RUSSH-EXTAGENT-UNSUPPORTED-OK")
 
+        // Android KeyFactory Ed25519 routes to AndroidKeyStore and
+        // rejects PKCS8 seed import; sign with the pure-Kotlin
+        // test signer below instead.
         val seed = ByteArray(32) { 0x55 }
-        val pkcs8 = byteArrayOf(
-            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b,
-            0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
-        ) + seed
-        val userPrivate = java.security.KeyFactory.getInstance("Ed25519")
-            .generatePrivate(java.security.spec.PKCS8EncodedKeySpec(pkcs8))
         val certBlob = android.util.Base64.decode(
             ANDROID_SMOKE_USER_CERT_BASE64,
             android.util.Base64.DEFAULT,
@@ -188,12 +185,9 @@ class AndroidEngineInstrumentedTest {
                     override suspend fun onSignatureRequest(
                         key: AuthKey,
                         dataToSign: ByteArray,
-                    ): ByteArray {
-                        val signer = java.security.Signature.getInstance("Ed25519")
-                        signer.initSign(userPrivate)
-                        signer.update(dataToSign)
-                        return sshStringAndroid("ssh-ed25519") + sshStringAndroid(signer.sign())
-                    }
+                    ): ByteArray =
+                        sshStringAndroid("ssh-ed25519") +
+                            sshStringAndroid(Ed25519TestSigner.sign(seed, dataToSign))
                 },
             )
         }
@@ -204,9 +198,8 @@ class AndroidEngineInstrumentedTest {
         println("ANDROID-RUSSH-CERT-AUTH-OK")
 
         // Agent forwarding with a real Ed25519 provider signature.
-        val agentKeyPair = java.security.KeyPairGenerator.getInstance("Ed25519")
-            .generateKeyPair()
-        val agentRawPublic = agentKeyPair.public.encoded.takeLast(32).toByteArray()
+        val agentSeed = ByteArray(32) { 0x66 }
+        val agentRawPublic = Ed25519TestSigner.publicKey(agentSeed)
         val agentAuthKey = AuthKey(
             id = "android-smoke-agent-key",
             algorithm = "ssh-ed25519",
@@ -216,12 +209,9 @@ class AndroidEngineInstrumentedTest {
         transport.requestAgentForwarding(object : SshAgentProvider {
             override suspend fun identities(): List<AuthKey> = listOf(agentAuthKey)
 
-            override suspend fun sign(key: AuthKey, dataToSign: ByteArray): ByteArray {
-                val signer = java.security.Signature.getInstance("Ed25519")
-                signer.initSign(agentKeyPair.private)
-                signer.update(dataToSign)
-                return sshStringAndroid("ssh-ed25519") + sshStringAndroid(signer.sign())
-            }
+            override suspend fun sign(key: AuthKey, dataToSign: ByteArray): ByteArray =
+                sshStringAndroid("ssh-ed25519") +
+                    sshStringAndroid(Ed25519TestSigner.sign(agentSeed, dataToSign))
         })
         val channel = transport.openChannel()
         val sb = StringBuilder()
@@ -271,3 +261,131 @@ private fun sshStringAndroid(text: String): ByteArray =
  */
 private const val ANDROID_SMOKE_USER_CERT_BASE64: String =
     "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAEHlikjm9+23t6MMQZAyNthIAAAAgxoImN8fTEOxXYnvgC6JZ0lN0n0qvZERwz/vlOjX3MkIAAAAAAAAAAgAAAAEAAAAQcnVzc2gtc21va2UtdXNlcgAAAAgAAAAEZGVtbwAAAAAAAAAAAAAAAPSGVwAAAAAAAAAAAAAAAAAAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIKzcyElNRY9Ep6qsHWqE7GJNruiENtsq4m5numRaEGIoAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEAYWF6HYpYtWeZHqnz+uynDP2fJUsblTkceD4S6NXsvoAvfuqTfsEztfFDRAUsXjPl24mcpuO3hYH978jqd7bEE"
+
+/**
+ * Pure-Kotlin Ed25519 signing for the instrumented test: Android's
+ * KeyFactory.getInstance("Ed25519") routes to the AndroidKeyStore
+ * provider, which rejects PKCS8 seed import. RFC 8032 with
+ * BigInteger extended-coordinate point math; test-only, not
+ * constant-time.
+ */
+private object Ed25519TestSigner {
+    private val p: java.math.BigInteger =
+        java.math.BigInteger.ONE.shiftLeft(255).subtract(java.math.BigInteger.valueOf(19))
+    private val l: java.math.BigInteger = java.math.BigInteger.ONE.shiftLeft(252)
+        .add(java.math.BigInteger("27742317777372353535851937790883648493"))
+    private val d: java.math.BigInteger = java.math.BigInteger.valueOf(-121665)
+        .multiply(java.math.BigInteger.valueOf(121666).modInverse(p)).mod(p)
+    private val i: java.math.BigInteger =
+        java.math.BigInteger.TWO.modPow(p.subtract(java.math.BigInteger.ONE).divide(java.math.BigInteger.valueOf(4)), p)
+
+    private fun sha512(data: ByteArray): ByteArray =
+        java.security.MessageDigest.getInstance("SHA-512").digest(data)
+
+    private fun leToBig(bytes: ByteArray): java.math.BigInteger =
+        java.math.BigInteger(1, bytes.reversedArray())
+
+    private fun bigToLe(value: java.math.BigInteger, size: Int): ByteArray {
+        val be = value.toByteArray()
+        val out = ByteArray(size)
+        for (index in be.indices) {
+            val pos = be.size - 1 - index
+            if (pos in 0 until size) out[pos] = be[index]
+        }
+        return out
+    }
+
+    private class Point(
+        val x: java.math.BigInteger,
+        val y: java.math.BigInteger,
+        val z: java.math.BigInteger,
+        val t: java.math.BigInteger,
+    )
+
+    private fun basePoint(): Point {
+        val by = java.math.BigInteger.valueOf(4)
+            .multiply(java.math.BigInteger.valueOf(5).modInverse(p)).mod(p)
+        val bx = recoverX(by)
+        return Point(bx, by, java.math.BigInteger.ONE, bx.multiply(by).mod(p))
+    }
+
+    private fun recoverX(y: java.math.BigInteger): java.math.BigInteger {
+        val xx = y.multiply(y).subtract(java.math.BigInteger.ONE)
+            .multiply(
+                d.multiply(y).multiply(y).add(java.math.BigInteger.ONE).modInverse(p)
+            ).mod(p)
+        var x = xx.modPow(
+            p.add(java.math.BigInteger.valueOf(3)).divide(java.math.BigInteger.valueOf(8)), p
+        )
+        if (x.multiply(x).subtract(xx).mod(p) != java.math.BigInteger.ZERO) {
+            x = x.multiply(i).mod(p)
+        }
+        if (x.testBit(0)) x = p.subtract(x)
+        return x
+    }
+
+    private fun add(a: Point, b: Point): Point {
+        val a1 = a.y.subtract(a.x).multiply(b.y.subtract(b.x)).mod(p)
+        val b1 = a.y.add(a.x).multiply(b.y.add(b.x)).mod(p)
+        val c1 = a.t.multiply(java.math.BigInteger.TWO).multiply(d).multiply(b.t).mod(p)
+        val d1 = a.z.multiply(java.math.BigInteger.TWO).multiply(b.z).mod(p)
+        val e = b1.subtract(a1).mod(p)
+        val f = d1.subtract(c1).mod(p)
+        val g = d1.add(c1).mod(p)
+        val h = b1.add(a1).mod(p)
+        return Point(
+            e.multiply(f).mod(p),
+            g.multiply(h).mod(p),
+            f.multiply(g).mod(p),
+            e.multiply(h).mod(p),
+        )
+    }
+
+    private fun scalarmult(point: Point, scalar: java.math.BigInteger): Point {
+        var result = Point(
+            java.math.BigInteger.ZERO, java.math.BigInteger.ONE,
+            java.math.BigInteger.ONE, java.math.BigInteger.ZERO,
+        )
+        var addend = point
+        var k = scalar
+        while (k > java.math.BigInteger.ZERO) {
+            if (k.testBit(0)) result = add(result, addend)
+            addend = add(addend, addend)
+            k = k.shiftRight(1)
+        }
+        return result
+    }
+
+    private fun encodePoint(point: Point): ByteArray {
+        val zInv = point.z.modInverse(p)
+        val x = point.x.multiply(zInv).mod(p)
+        val y = point.y.multiply(zInv).mod(p)
+        val out = bigToLe(y, 32)
+        if (x.testBit(0)) out[31] = (out[31].toInt() or 0x80).toByte()
+        return out
+    }
+
+    private fun clampedScalar(seed: ByteArray): Pair<java.math.BigInteger, ByteArray> {
+        val h = sha512(seed)
+        val aBytes = h.copyOfRange(0, 32)
+        aBytes[0] = (aBytes[0].toInt() and 248).toByte()
+        aBytes[31] = (aBytes[31].toInt() and 63).toByte()
+        aBytes[31] = (aBytes[31].toInt() or 64).toByte()
+        return leToBig(aBytes) to h.copyOfRange(32, 64)
+    }
+
+    fun publicKey(seed: ByteArray): ByteArray {
+        val (a, _) = clampedScalar(seed)
+        return encodePoint(scalarmult(basePoint(), a))
+    }
+
+    fun sign(seed: ByteArray, message: ByteArray): ByteArray {
+        val (a, prefix) = clampedScalar(seed)
+        val publicKey = encodePoint(scalarmult(basePoint(), a))
+        val r = leToBig(sha512(prefix + message)).mod(l)
+        val rEncoded = encodePoint(scalarmult(basePoint(), r))
+        val k = leToBig(sha512(rEncoded + publicKey + message)).mod(l)
+        val s = r.add(k.multiply(a)).mod(l)
+        return rEncoded + bigToLe(s, 32)
+    }
+}
