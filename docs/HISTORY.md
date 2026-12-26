@@ -133,8 +133,7 @@ byte stream），再擴充 SSH 可插拔介面，把 cbssh 也納入 capability
   外部 ssh-agent 認證、PIV、GSSAPI、unix socket forwarding；
   SFTP sshlib 有但介面尚無形狀。cert host key 需 opt-in，
   agent forwarding 對開啟後 channel 生效；FIDO2 sk- / cert 認證
-  為簽名外包接線，未以真硬體/真 cert 驗證。russh forwarding /
-  X11 / agent / SFTP 仍拋不支援。
+  為簽名外包接線，未以真硬體/真 cert 驗證。russh X11 / SFTP 仍拋不支援（forwarding 批三、agent 批四已接）。
 - Android emulator（KVM）與 Xvfb Desktop 為 CI 模擬證據，
   不等於實機/真桌面（GPU、真鍵盤、IME 未驗）。
 - publickey 認證 UI 未接 adapter（callbacks 介面已備）；

@@ -38,6 +38,11 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "
 jni = { version = "0.21", optional = true }
 
 rand = { version = "0.10", features = ["thread_rng"] }
+# Host-key certificate fingerprint: SHA256 over the certificate blob
+# (aligns with cbssh KeyFingerprint over the encoded blob).
+sha2 = "0.11"
+# Smoke server verifies forwarded-agent Ed25519 signatures.
+ed25519-dalek = "3"
 
 [profile.release]
 opt-level = 2

@@ -17,7 +17,16 @@ object SshEngineCapabilities {
      * （0.A.A）：local/remote port forwarding、SOCKS5 dynamic
      * （ffi 自寫 server，TCP CONNECT only，UDP ASSOCIATE/BIND 明確
      * 拒絕 REP=7、no-auth only）、jump host 多跳（上限 32，錯誤
-     * 歸因第幾跳）。
+     * 歸因第幾跳）；加批四認證補完（0.A.B）：OpenSSH certificate
+     * 認證（簽名外包 app callback）、host key certificate（opt-in
+     * 廣告，CA 信任由 app 在 verifyHostKey 判斷）、hostkeys
+     * extension 學習（prove 驗證通過才回報 onHostKeysUpdated）、
+     * agent forwarding relay（identities/sign only，add/remove/
+     * lock/extension 回 agent failure）。
+     *
+     * 這是三平台共通集（22 項）。外部 ssh-agent 認證只有 Desktop
+     * 有 agent 可連，另見 [RUSSH_DESKTOP]；Android/iOS 開啟
+     * externalAgent 明確拋 UnsupportedSshFeature，不假裝支援。
      */
     val RUSSH: Set<SshCapability> = setOf(
         SshCapability.JUMP_HOST,
@@ -38,7 +47,17 @@ object SshEngineCapabilities {
         SshCapability.KEEPALIVE_CONFIG,
         SshCapability.REKEY_CONFIG,
         SshCapability.MULTI_CHANNEL,
+        SshCapability.AUTH_CERTIFICATE,
+        SshCapability.HOSTKEY_CERTIFICATE,
+        SshCapability.HOSTKEY_UPDATE_LEARNING,
+        SshCapability.AGENT_FORWARDING,
     )
+
+    /**
+     * russh Desktop 集（23 項）：共通集 + 外部 ssh-agent 認證
+     * （unix UDS/SSH_AUTH_SOCK、Windows named pipe/Pageant）。
+     */
+    val RUSSH_DESKTOP: Set<SshCapability> = RUSSH + SshCapability.AUTH_EXTERNAL_AGENT
 
     /**
      * cbssh（ConnectBot sshlib 0.6.15，純 JVM jar，Android/Desktop 共用）。
@@ -78,11 +97,13 @@ object SshEngineCapabilities {
     /**
      * 平台感知版本：cbssh 是純 JVM jar，iOS 上完全不可用（空集合，
      * 呼叫拋 UnsupportedSshFeature engine=CBSSH platform=IOS）；
-     * russh 三平台皆可（JVM/Android JNI、iOS cinterop staticlib）。
+     * russh 三平台皆可（JVM/Android JNI、iOS cinterop staticlib），
+     * Desktop 多外部 ssh-agent 一項。
      */
     fun of(engine: SshEngine, platform: SshPlatform = currentSshPlatform): Set<SshCapability> =
         when (engine) {
-            SshEngine.RUSSH -> RUSSH
+            SshEngine.RUSSH ->
+                if (platform == SshPlatform.DESKTOP) RUSSH_DESKTOP else RUSSH
             SshEngine.CBSSH -> if (platform == SshPlatform.IOS) emptySet() else CBSSH
             SshEngine.FAKE -> FAKE
         }

@@ -36,8 +36,22 @@
 //! wait for the server's success/failure reply (russh only enqueues the
 //! request; the reply arrives as ChannelMsg::Success/Failure on the
 //! read half, correlated FIFO here) and report rejection as an error,
-//! never fake success. X11/agent/SFTP are not exposed here
-//! yet; the Kotlin layer reports them as UnsupportedSshFeature.
+//! never fake success. Plus 批四 auth completion: OpenSSH certificate
+//! authentication (external signer, same callback as publickey),
+//! host-key certificates (opt-in advertisement via
+//! `Preferred::host_key_certificates`; the verify callback receives
+//! the certificate blob and CA trust is the app's decision, russh
+//! does not validate CA/principals for us), hostkeys-00 learning
+//! (announced keys are only reported after a successful
+//! hostkeys-prove round trip, as added/removed diffs), external
+//! ssh-agent authentication (AgentClient over UDS on unix / Pageant
+//! or named pipe on Windows; the Kotlin layer only enables it on
+//! Desktop, Android/iOS report it unsupported), and agent forwarding
+//! (auth-agent-req on the main channel; server-opened agent channels
+//! are relayed to the Kotlin SshAgentProvider with a hand-written
+//! agent protocol: identities + sign, everything else failure).
+//! X11/SFTP are not exposed here yet; the Kotlin layer reports them
+//! as UnsupportedSshFeature.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -103,6 +117,20 @@ trait Callbacks: ChannelCallbacks {
         prompts: &[String],
         echo: &[bool],
     ) -> Option<Vec<String>>;
+    /// hostkeys-00 learning (批四): keys the server announced and
+    /// proved ownership of, diffed against the previous announcement.
+    /// Each entry: "algorithm\tbase64blob\tfingerprintSha256\tisCert".
+    fn on_host_keys_updated(&self, added: &[String], removed: &[String]);
+}
+
+/// Agent-forwarding provider callbacks (批四): the Kotlin
+/// SshAgentProvider behind the relay. Identities use the same entry
+/// encoding as public_keys_needed plus a comment field:
+/// "id\talgorithm\tbase64blob\tkind\tcomment".
+trait AgentProviderCallbacks: Send + Sync {
+    fn agent_identities(&self) -> Vec<String>;
+    /// Return the SSH signature blob, or None to refuse signing.
+    fn agent_sign(&self, key_id: &str, data: &[u8]) -> Option<Vec<u8>>;
 }
 
 #[cfg(feature = "jni")]
@@ -375,6 +403,66 @@ impl Callbacks for JavaCallbacks {
             read_string_array(env, &JObjectArray::from(v))
         })
     }
+
+    fn on_host_keys_updated(&self, added: &[String], removed: &[String]) {
+        self.with_env(|env, obj| {
+            let added_arr = string_array(env, added)?;
+            let removed_arr = string_array(env, removed)?;
+            env.call_method(
+                obj,
+                "onHostKeysUpdated",
+                "([Ljava/lang/String;[Ljava/lang/String;)V",
+                &[
+                    JValue::Object(&added_arr),
+                    JValue::Object(&removed_arr),
+                ],
+            )
+            .ok()?;
+            Some(())
+        });
+    }
+}
+
+/// The provider object passed to requestAgentForwarding implements
+/// RusshAgentCallbacks (agentIdentities/agentSign); the same
+/// JavaCallbacks wrapper carries it.
+#[cfg(feature = "jni")]
+impl AgentProviderCallbacks for JavaCallbacks {
+    fn agent_identities(&self) -> Vec<String> {
+        self.with_env(|env, obj| {
+            let v = env
+                .call_method(obj, "agentIdentities", "()[Ljava/lang/String;", &[])
+                .ok()?
+                .l()
+                .ok()?;
+            if v.is_null() {
+                return Some(Vec::new());
+            }
+            read_string_array(env, &JObjectArray::from(v))
+        })
+        .unwrap_or_default()
+    }
+
+    fn agent_sign(&self, key_id: &str, data: &[u8]) -> Option<Vec<u8>> {
+        self.with_env(|env, obj| {
+            let id = env.new_string(key_id).ok()?;
+            let arr = env.byte_array_from_slice(data).ok()?;
+            let v = env
+                .call_method(
+                    obj,
+                    "agentSign",
+                    "(Ljava/lang/String;[B)[B",
+                    &[JValue::Object(&id), JValue::Object(&arr)],
+                )
+                .ok()?
+                .l()
+                .ok()?;
+            if v.is_null() {
+                return None;
+            }
+            env.convert_byte_array(JByteArray::from(v)).ok()
+        })
+    }
 }
 
 #[cfg(feature = "jni")]
@@ -445,11 +533,96 @@ fn find_remote_route(
         .cloned()
 }
 
+/// Agent-forwarding provider slot shared between the final hop's
+/// Handler (server-opened agent channels) and the Session
+/// (request_agent_forwarding installs the provider). Intermediate
+/// jump handlers get their own empty slot, so a jump server cannot
+/// reach the provider.
+type AgentProviderSlot = Arc<Mutex<Option<Arc<dyn AgentProviderCallbacks>>>>;
+
+/// OpenSSH-style SHA256 fingerprint ("SHA256:<base64-nopad>") over a
+/// key/certificate blob. Plain keys could use PublicKey::fingerprint,
+/// but a certificate's fingerprint here is over the certificate blob
+/// itself (cbssh KeyFingerprint over the encoded blob, same shape).
+fn blob_fingerprint_sha256(blob: &[u8]) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(blob);
+    format!("SHA256:{}", base64_nopad(&digest))
+}
+
+fn base64_nopad(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0] as u32,
+            *chunk.get(1).unwrap_or(&0) as u32,
+            *chunk.get(2).unwrap_or(&0) as u32,
+        ];
+        let n = (b[0] << 16) | (b[1] << 8) | b[2];
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(n >> 6) as usize & 63] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[n as usize & 63] as char);
+        }
+    }
+    out
+}
+
+/// Encode one host key for on_host_keys_updated:
+/// "algorithm\tbase64blob\tfingerprintSha256\tisCert".
+fn host_key_entry(key: &russh::keys::PublicKey) -> String {
+    let blob = key.to_bytes().unwrap_or_default();
+    format!(
+        "{}\t{}\t{}\t0",
+        key.algorithm(),
+        base64_nopad(&blob),
+        blob_fingerprint_sha256(&blob)
+    )
+}
+
+/// Diff a proven hostkeys announcement against the previous one.
+/// Returns (added, removed) encoded entries; comparison is by key
+/// blob, so comment changes do not count as updates.
+fn host_keys_diff(
+    previous: &[russh::keys::PublicKey],
+    announced: &[russh::keys::PublicKey],
+) -> (Vec<String>, Vec<String>) {
+    let blob_of = |key: &russh::keys::PublicKey| key.to_bytes().unwrap_or_default();
+    let previous_blobs: Vec<Vec<u8>> = previous.iter().map(blob_of).collect();
+    let announced_blobs: Vec<Vec<u8>> = announced.iter().map(blob_of).collect();
+    let added = announced
+        .iter()
+        .zip(&announced_blobs)
+        .filter(|(_, blob)| !previous_blobs.contains(blob))
+        .map(|(key, _)| host_key_entry(key))
+        .collect();
+    let removed = previous
+        .iter()
+        .zip(&previous_blobs)
+        .filter(|(_, blob)| !announced_blobs.contains(blob))
+        .map(|(key, _)| host_key_entry(key))
+        .collect();
+    (added, removed)
+}
+
 struct Handler {
     callbacks: Arc<dyn Callbacks>,
     hostname: String,
     port: u16,
     remote_routes: RemoteRoutes,
+    agent_provider: AgentProviderSlot,
+    /// Previously announced+proven host keys (hostkeys-00 learning);
+    /// only the final hop's handler ever sees announcements in
+    /// practice, but each hop tracks its own.
+    announced_host_keys: Arc<Mutex<Vec<russh::keys::PublicKey>>>,
+    /// Whether the negotiated host key was a certificate, remembered
+    /// from check_server_key so kex_done can report the certificate
+    /// algorithm name (russh Names.key is always the plain algorithm).
+    host_key_is_certificate: bool,
 }
 
 impl client::Handler for Handler {
@@ -459,11 +632,30 @@ impl client::Handler for Handler {
         &mut self,
         server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        let key = server_public_key.public_key();
-        let algorithm = key.algorithm().to_string();
-        let openssh = key.to_openssh().unwrap_or_default();
-        let fingerprint = format!("{}", key.fingerprint(HashAlg::Sha256));
-        let is_cert = server_public_key.certificate().is_some();
+        // Certificate (批四 HOSTKEY_CERTIFICATE): the callback gets
+        // the certificate algorithm name and the full certificate
+        // blob (OpenSSH line), is_certificate=true. russh does not
+        // validate the CA signature, validity or principals for the
+        // app; trust judgment is the callback's (cbssh same shape).
+        let (algorithm, openssh, fingerprint, is_cert) =
+            if let Some(cert) = server_public_key.certificate() {
+                let blob = cert.to_bytes().unwrap_or_default();
+                (
+                    cert.algorithm().to_certificate_type(),
+                    cert.to_openssh().unwrap_or_default(),
+                    blob_fingerprint_sha256(&blob),
+                    true,
+                )
+            } else {
+                let key = server_public_key.public_key();
+                (
+                    key.algorithm().to_string(),
+                    key.to_openssh().unwrap_or_default(),
+                    format!("{}", key.fingerprint(HashAlg::Sha256)),
+                    false,
+                )
+            };
+        self.host_key_is_certificate = is_cert;
         Ok(self.callbacks.verify_host_key(
             &self.hostname,
             self.port,
@@ -496,13 +688,83 @@ impl client::Handler for Handler {
             russh::compression::Compression::Zlib => "zlib",
             russh::compression::Compression::ZlibOpenSSH => "zlib@openssh.com",
         };
+        // Negotiated as a certificate: report the certificate
+        // algorithm name so the Kotlin side can assert it (Names.key
+        // alone is always the plain algorithm).
+        let host_key = if self.host_key_is_certificate {
+            names.key.to_certificate_type()
+        } else {
+            names.key.to_string()
+        };
         self.callbacks.on_connection_info(
             names.kex.as_ref(),
-            &names.key.to_string(),
+            &host_key,
             names.client_cipher.as_ref(),
             names.client_mac.as_ref(),
             compression,
         );
+        Ok(())
+    }
+
+    /// hostkeys-00@openssh.com learning (批四): the server announced
+    /// its host keys. They are not trusted yet: ask the server to
+    /// prove ownership (hostkeys-prove) and only then report the
+    /// added/removed diff to the app. Proof failure reports nothing.
+    async fn openssh_ext_host_keys_announced(
+        &mut self,
+        keys: Vec<russh::keys::PublicKey>,
+        session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        session.request_hostkeys_prove(reply_tx, keys.clone())?;
+        let callbacks = self.callbacks.clone();
+        let announced = self.announced_host_keys.clone();
+        // Do not await the proof inside this callback (russh docs);
+        // the reply arrives on the session loop we are part of.
+        tokio::spawn(async move {
+            match reply_rx.await {
+                Ok(Ok(())) => {
+                    let (added, removed) = {
+                        let mut previous = announced.lock().unwrap();
+                        let diff = host_keys_diff(&previous, &keys);
+                        *previous = keys;
+                        diff
+                    };
+                    if !added.is_empty() || !removed.is_empty() {
+                        callbacks.on_host_keys_updated(&added, &removed);
+                    }
+                }
+                Ok(Err(e)) => {
+                    eprintln!("russh-ffi: hostkeys-prove failed, keys not learned: {e}");
+                }
+                Err(_) => {
+                    eprintln!("russh-ffi: hostkeys-prove reply channel closed");
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Agent forwarding (批四): the server opened an
+    /// auth-agent@openssh.com channel. Only accepted when a provider
+    /// was installed via request_agent_forwarding; relayed to the
+    /// Kotlin SshAgentProvider (identities/sign only).
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let provider = self.agent_provider.lock().unwrap().clone();
+        let Some(provider) = provider else {
+            eprintln!("russh-ffi: rejecting agent channel (no provider installed)");
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        reply.accept().await;
+        tokio::spawn(relay_agent_channel(channel.into_stream(), provider));
         Ok(())
     }
 
@@ -545,6 +807,186 @@ impl client::Handler for Handler {
             }
         }
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Agent forwarding relay (批四): hand-written SSH agent protocol
+// (draft-miller-ssh-agent) between the server-opened agent channel
+// and the Kotlin SshAgentProvider. Only REQUEST_IDENTITIES and
+// SIGN_REQUEST are served; add/remove/lock/extension (including
+// session-bind) get SSH_AGENT_FAILURE, matching the cbssh provider
+// shape where those operations are undefined. Frames are
+// uint32 length + payload, capped like russh's own agent client.
+// ---------------------------------------------------------------------------
+
+mod agent_msg {
+    pub const FAILURE: u8 = 5;
+    pub const IDENTITIES_ANSWER: u8 = 12;
+    pub const SIGN_RESPONSE: u8 = 14;
+    pub const REQUEST_IDENTITIES: u8 = 11;
+    pub const SIGN_REQUEST: u8 = 13;
+}
+
+const MAX_AGENT_FRAME_LEN: usize = 256 * 1024;
+
+fn ssh_string(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+/// Read one SSH string from `buf` at `pos`; None on truncation.
+fn read_ssh_string<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let len_bytes = buf.get(*pos..*pos + 4)?;
+    let len = u32::from_be_bytes(len_bytes.try_into().ok()?) as usize;
+    *pos += 4;
+    let bytes = buf.get(*pos..*pos + len)?;
+    *pos += len;
+    Some(bytes)
+}
+
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some((byte - b'A') as u32),
+            b'a'..=b'z' => Some((byte - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((byte - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = input.bytes().filter(|b| *b != b'=').collect();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks(4) {
+        if chunk.len() == 1 {
+            return None;
+        }
+        let mut n: u32 = 0;
+        for (i, byte) in chunk.iter().enumerate() {
+            n |= value(*byte)? << (18 - 6 * i);
+        }
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
+/// One provider identity entry:
+/// "id\talgorithm\tbase64blob\tkind\tcomment" (comment optional).
+struct AgentIdentityEntry {
+    id: String,
+    blob: Vec<u8>,
+    comment: String,
+}
+
+fn parse_agent_identities(entries: &[String]) -> Vec<AgentIdentityEntry> {
+    let mut out = Vec::new();
+    for entry in entries {
+        let mut parts = entry.split('\t');
+        let (Some(id), Some(_algo), Some(blob_b64)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let _kind = parts.next();
+        let comment = parts.next().unwrap_or(id);
+        let Some(blob) = base64_decode(blob_b64) else {
+            eprintln!("russh-ffi: agent identity {id} blob is not base64, skipped");
+            continue;
+        };
+        out.push(AgentIdentityEntry {
+            id: id.to_string(),
+            blob,
+            comment: comment.to_string(),
+        });
+    }
+    out
+}
+
+/// Build one agent reply payload for a request payload. Pure
+/// function over the provider so it is unit-testable without a
+/// channel. `known` caches the last identities list for sign lookup
+/// (the sign request only carries the key blob).
+fn agent_reply(
+    provider: &dyn AgentProviderCallbacks,
+    known: &mut Vec<AgentIdentityEntry>,
+    request: &[u8],
+) -> Vec<u8> {
+    let failure = vec![agent_msg::FAILURE];
+    let Some((&msg_type, body)) = request.split_first() else {
+        return failure;
+    };
+    match msg_type {
+        agent_msg::REQUEST_IDENTITIES => {
+            *known = parse_agent_identities(&provider.agent_identities());
+            let mut out = vec![agent_msg::IDENTITIES_ANSWER];
+            out.extend_from_slice(&(known.len() as u32).to_be_bytes());
+            for identity in known.iter() {
+                ssh_string(&mut out, &identity.blob);
+                ssh_string(&mut out, identity.comment.as_bytes());
+            }
+            out
+        }
+        agent_msg::SIGN_REQUEST => {
+            let mut pos = 0;
+            let Some(key_blob) = read_ssh_string(body, &mut pos) else {
+                return failure;
+            };
+            let Some(data) = read_ssh_string(body, &mut pos) else {
+                return failure;
+            };
+            // Flags (RSA hash selection) follow; the provider signer
+            // receives the data as-is, same as cbssh AgentBridge.
+            if !known.iter().any(|identity| identity.blob == key_blob) {
+                *known = parse_agent_identities(&provider.agent_identities());
+            }
+            let Some(identity) = known.iter().find(|identity| identity.blob == key_blob) else {
+                eprintln!("russh-ffi: agent sign request for unknown key blob");
+                return failure;
+            };
+            let Some(signature_blob) = provider.agent_sign(&identity.id, data) else {
+                return failure;
+            };
+            let mut out = vec![agent_msg::SIGN_RESPONSE];
+            ssh_string(&mut out, &signature_blob);
+            out
+        }
+        _ => failure,
+    }
+}
+
+async fn relay_agent_channel(
+    mut stream: russh::ChannelStream<client::Msg>,
+    provider: Arc<dyn AgentProviderCallbacks>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut known: Vec<AgentIdentityEntry> = Vec::new();
+    loop {
+        let mut len_bytes = [0u8; 4];
+        if stream.read_exact(&mut len_bytes).await.is_err() {
+            return;
+        }
+        let len = u32::from_be_bytes(len_bytes) as usize;
+        if len == 0 || len > MAX_AGENT_FRAME_LEN {
+            eprintln!("russh-ffi: agent frame length {len} out of range, closing relay");
+            return;
+        }
+        let mut request = vec![0u8; len];
+        if stream.read_exact(&mut request).await.is_err() {
+            return;
+        }
+        let reply = agent_reply(provider.as_ref(), &mut known, &request);
+        let mut frame = Vec::with_capacity(4 + reply.len());
+        frame.extend_from_slice(&(reply.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&reply);
+        if stream.write_all(&frame).await.is_err() || stream.flush().await.is_err() {
+            return;
+        }
     }
 }
 
@@ -610,6 +1052,17 @@ struct Session {
     queue: WriterQueue,
     /// Remote-forward routes shared with the final hop's Handler.
     remote_routes: RemoteRoutes,
+    /// Agent-forwarding provider slot shared with the final hop's
+    /// Handler (批四).
+    agent_provider: AgentProviderSlot,
+    /// Main shell channel write half, retained so agent forwarding
+    /// can send auth-agent-req on it after connect (批四).
+    main_writer: Arc<russh::ChannelWriteHalf<client::Msg>>,
+    /// FIFO of outstanding want_reply requests on the main channel,
+    /// pre-seeded with the PTY + shell replies from connect so the
+    /// agent-forward reply correlates correctly.
+    main_pending: Arc<tokio::sync::Mutex<VecDeque<oneshot::Sender<bool>>>>,
+    main_request_lock: tokio::sync::Mutex<()>,
 }
 
 fn sessions() -> &'static Mutex<HashMap<i64, Arc<Session>>> {
@@ -648,6 +1101,14 @@ struct ConnectParams {
     ip_version: i32,
     /// 批三 jump host 鏈（依序連，最後一跳才是 host/port/username）。
     jump_hosts: Vec<JumpHop>,
+    /// 批四：廣告 host key certificate 演算法（opt-in，對齊 cbssh
+    /// hostKeyCertificates；algorithm order 含 cert 名稱時也開啟）。
+    host_key_certificates: bool,
+    /// 批四：外部 ssh-agent 認證（Desktop only，Kotlin 層把關）。
+    external_agent: bool,
+    /// 批四：agent socket 路徑（unix UDS / Windows named pipe）；
+    /// "" = 平台預設（SSH_AUTH_SOCK / Pageant）。
+    external_agent_socket: String,
 }
 
 /// Jump host 一跳（對齊 Kotlin JumpHost / cbssh Hop 形狀）。
@@ -920,7 +1381,7 @@ fn parse_kex(names: &[&str]) -> Result<Vec<russh::kex::Name>, BoxError> {
 }
 
 /// host key 白名單：Algorithm::from_str 對未知名稱回 Other，
-/// 不先擋會變成協商默默失敗；cert 名稱留批四（HOSTKEY_CERTIFICATE）。
+/// 不先擋會變成協商默默失敗；cert 名稱分流見 parse_host_key。
 const KNOWN_HOST_KEY_ALGOS: &[&str] = &[
     "ssh-ed25519",
     "ecdsa-sha2-nistp256",
@@ -935,25 +1396,38 @@ const KNOWN_HOST_KEY_ALGOS: &[&str] = &[
     "sk-ecdsa-sha2-nistp256@openssh.com",
 ];
 
-fn parse_host_key(names: &[&str]) -> Result<Vec<russh::keys::Algorithm>, BoxError> {
+/// 批四：host key 名稱分流 plain / certificate 兩清單。russh
+/// Preferred 把 cert 廣告放在獨立的 host_key_certificates 清單
+/// （存 plain Algorithm，廣告時衍生 *-cert-v01@openssh.com 名稱，
+/// 且排在 plain 之前）。cert 名稱的 base 必須在白名單內。
+fn parse_host_key(
+    names: &[&str],
+) -> Result<(Vec<russh::keys::Algorithm>, Vec<russh::keys::Algorithm>), BoxError> {
     use std::str::FromStr;
-    let mut out = Vec::new();
+    let mut plain = Vec::new();
+    let mut cert = Vec::new();
     for name in names {
-        if name.ends_with("-cert-v01@openssh.com") {
-            return Err(format!(
-                "russh algorithm order: host key certificate algorithm '{name}' \
-                 is not exposed yet (HOSTKEY_CERTIFICATE)"
-            )
-            .into());
+        if let Some(base) = name.strip_suffix("-cert-v01@openssh.com") {
+            if !KNOWN_HOST_KEY_ALGOS.contains(&base) {
+                return Err(unknown_algo("host key", name));
+            }
+            let algo = russh::keys::Algorithm::from_str(base)
+                .map_err(|_| unknown_algo("host key", name))?;
+            if !cert.contains(&algo) {
+                cert.push(algo);
+            }
+            continue;
         }
         if !KNOWN_HOST_KEY_ALGOS.contains(name) {
             return Err(unknown_algo("host key", name));
         }
-        out.push(
-            russh::keys::Algorithm::from_str(name).map_err(|_| unknown_algo("host key", name))?,
-        );
+        let algo =
+            russh::keys::Algorithm::from_str(name).map_err(|_| unknown_algo("host key", name))?;
+        if !plain.contains(&algo) {
+            plain.push(algo);
+        }
     }
-    Ok(out)
+    Ok((plain, cert))
 }
 
 fn parse_cipher(names: &[&str]) -> Result<Vec<russh::cipher::Name>, BoxError> {
@@ -1003,7 +1477,7 @@ fn apply_connect_options(
     use std::borrow::Cow;
     if let Some(preset) = preset_lists(&params.crypto_preset)? {
         config.preferred.kex = Cow::Owned(parse_kex(preset.kex)?);
-        config.preferred.key = Cow::Owned(parse_host_key(preset.host_key)?);
+        config.preferred.key = Cow::Owned(parse_host_key(preset.host_key)?.0);
         config.preferred.cipher = Cow::Owned(parse_cipher(preset.cipher)?);
         config.preferred.mac = Cow::Owned(parse_mac(preset.mac)?);
     }
@@ -1011,9 +1485,28 @@ fn apply_connect_options(
     if !kex.is_empty() {
         config.preferred.kex = Cow::Owned(parse_kex(&kex)?);
     }
+    // 批四 host key certificate 廣告（opt-in）：order 內的 cert 名稱
+    // 直接指定 cert 清單；host_key_certificates 開關則把最終 plain
+    // 清單整份衍生 cert 變體。兩者皆無時不廣告 cert（對齊 cbssh
+    // 預設不廣告，避免只 pin plain key 的 app 被 cert 協商卡住）。
+    // order 只給 cert 名稱時 plain 清單用 cert 的 base 演算法
+    // （cert 優先、plain 同演算法 fallback，文件註明）。
     let host_key = parse_name_list(&params.host_key_order);
+    let mut cert_algos: Vec<russh::keys::Algorithm> = Vec::new();
     if !host_key.is_empty() {
-        config.preferred.key = Cow::Owned(parse_host_key(&host_key)?);
+        let (plain, cert) = parse_host_key(&host_key)?;
+        cert_algos = cert;
+        config.preferred.key = Cow::Owned(if plain.is_empty() {
+            cert_algos.clone()
+        } else {
+            plain
+        });
+    }
+    if cert_algos.is_empty() && params.host_key_certificates {
+        cert_algos = config.preferred.key.iter().cloned().collect();
+    }
+    if !cert_algos.is_empty() {
+        config.preferred.host_key_certificates = Cow::Owned(cert_algos);
     }
     let cipher = parse_name_list(&params.cipher_order);
     if !cipher.is_empty() {
@@ -1165,13 +1658,141 @@ impl tokio::io::AsyncWrite for HopStream {
 /// 單跳認證（none probe -> publickey 外包簽名 -> password ->
 /// keyboard-interactive）。每跳獨立認證與 host key 驗證，回呼以
 /// 該跳 hostname/username 區分（cbssh jump chain 同形狀）。
+/// 連外部 ssh-agent（批四 AUTH_EXTERNAL_AGENT）：unix 走 UDS
+/// （socket 空 = SSH_AUTH_SOCK），Windows 走 named pipe（socket
+/// 非空）或 Pageant（socket 空）。Android/iOS 同為 unix cfg 能編，
+/// 但 Kotlin 層只在 Desktop 開啟（無外部 agent 的平台明確不支援）。
+async fn connect_external_agent(
+    socket: &str,
+) -> Result<
+    russh::keys::agent::client::AgentClient<
+        Box<dyn russh::keys::agent::client::AgentStream + Send + Unpin>,
+    >,
+    String,
+> {
+    use russh::keys::agent::client::AgentClient;
+    #[cfg(windows)]
+    {
+        if socket.is_empty() {
+            AgentClient::connect_pageant()
+                .await
+                .map(|client| client.dynamic())
+                .map_err(|e| format!("external agent (Pageant) connect failed: {e}"))
+        } else {
+            AgentClient::connect_named_pipe(socket)
+                .await
+                .map(|client| client.dynamic())
+                .map_err(|e| format!("external agent (named pipe {socket}) connect failed: {e}"))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if socket.is_empty() {
+            AgentClient::connect_env()
+                .await
+                .map(|client| client.dynamic())
+                .map_err(|e| format!("external agent (SSH_AUTH_SOCK) connect failed: {e}"))
+        } else {
+            AgentClient::connect_uds(socket)
+                .await
+                .map(|client| client.dynamic())
+                .map_err(|e| format!("external agent (socket {socket}) connect failed: {e}"))
+        }
+    }
+}
+
+/// 外部 agent 認證：列 identities（含 cert identity）逐一試，
+/// 簽名由 agent 本人做（AgentClient 實作 russh Signer）。
+/// 回傳 Ok(true) 認證成功；Ok(false) agent 可用但全被拒；
+/// Err 附原因（連不上/列不出 identities），呼叫端併入最終錯誤。
+async fn authenticate_external_agent(
+    session: &mut client::Handle<Handler>,
+    hop: &JumpHop,
+    socket: &str,
+    remaining: &mut Vec<String>,
+) -> Result<bool, String> {
+    use russh::keys::agent::AgentIdentity;
+    let mut agent = connect_external_agent(socket).await?;
+    // Destination-constrained identities need session-bind; plain
+    // identities work without it. Bind best-effort when russh has
+    // the binding context, never fail auth just for the bind.
+    if let Some(binding) = session.agent_session_binding() {
+        if let Err(e) = agent.bind_session(binding, false).await {
+            eprintln!("russh-ffi: agent session-bind failed (continuing): {e}");
+        }
+    }
+    let identities = agent
+        .request_identities()
+        .await
+        .map_err(|e| format!("external agent identities failed: {e}"))?;
+    if identities.is_empty() {
+        return Err("external agent has no identities".into());
+    }
+    for identity in identities {
+        let result = match &identity {
+            AgentIdentity::PublicKey { key, .. } => {
+                let hash_alg = if key.algorithm().is_rsa() {
+                    session
+                        .best_supported_rsa_hash()
+                        .await
+                        .ok()
+                        .flatten()
+                        .flatten()
+                } else {
+                    None
+                };
+                session
+                    .authenticate_publickey_with(&hop.username, key.clone(), hash_alg, &mut agent)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            AgentIdentity::Certificate { certificate, .. } => {
+                let hash_alg = if certificate.algorithm().is_rsa() {
+                    session
+                        .best_supported_rsa_hash()
+                        .await
+                        .ok()
+                        .flatten()
+                        .flatten()
+                } else {
+                    None
+                };
+                session
+                    .authenticate_certificate_with(
+                        &hop.username,
+                        certificate.clone(),
+                        hash_alg,
+                        &mut agent,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+        };
+        match result {
+            Ok(AuthResult::Success) => return Ok(true),
+            Ok(AuthResult::Failure {
+                remaining_methods, ..
+            }) => {
+                *remaining = remaining_methods.iter().map(String::from).collect();
+            }
+            Err(e) => {
+                eprintln!("russh-ffi: external agent sign/auth error: {e}");
+            }
+        }
+    }
+    Ok(false)
+}
+
 async fn authenticate_hop(
     session: &mut client::Handle<Handler>,
     hop: &JumpHop,
     callbacks: &Arc<dyn Callbacks>,
+    params: &ConnectParams,
 ) -> Result<(), BoxError> {
     let mut remaining: Vec<String> = Vec::new();
     let mut authed = false;
+    // 明確啟用的認證方式失敗原因，併入最終錯誤訊息不默默吞掉。
+    let mut auth_detail: Vec<String> = Vec::new();
     match session.authenticate_none(&hop.username).await? {
         AuthResult::Success => authed = true,
         AuthResult::Failure {
@@ -1195,12 +1816,49 @@ async fn authenticate_hop(
             ) else {
                 continue;
             };
+            let openssh = format!("{algo} {blob}");
+            let mut signer = CallbackSigner {
+                callbacks: callbacks.clone(),
+                key_id: id.to_string(),
+            };
+            // 批四 AUTH_CERTIFICATE：blob 是 OpenSSH certificate，
+            // 簽名同樣外包給 app（CallbackSigner），私鑰不進 Rust。
             if kind == "CERTIFICATE" {
-                // Certificate auth not exposed yet; Kotlin capability set
-                // does not claim AUTH_CERTIFICATE.
+                let Ok(cert) = russh::keys::Certificate::from_openssh(&openssh) else {
+                    eprintln!("russh-ffi: certificate parse failed for {algo}");
+                    auth_detail.push(format!("certificate {id} parse failed"));
+                    continue;
+                };
+                let hash_alg = if cert.algorithm().is_rsa() {
+                    session
+                        .best_supported_rsa_hash()
+                        .await
+                        .ok()
+                        .flatten()
+                        .flatten()
+                } else {
+                    None
+                };
+                match session
+                    .authenticate_certificate_with(&hop.username, cert, hash_alg, &mut signer)
+                    .await
+                {
+                    Ok(AuthResult::Success) => {
+                        authed = true;
+                        break;
+                    }
+                    Ok(AuthResult::Failure {
+                        remaining_methods, ..
+                    }) => {
+                        remaining = remaining_methods.iter().map(String::from).collect();
+                    }
+                    Err(e) => {
+                        eprintln!("russh-ffi: certificate auth signer error: {e}");
+                        continue;
+                    }
+                }
                 continue;
             }
-            let openssh = format!("{algo} {blob}");
             let Ok(public_key) = russh::keys::PublicKey::from_openssh(&openssh) else {
                 eprintln!("russh-ffi: public key parse failed for {algo}");
                 continue;
@@ -1214,10 +1872,6 @@ async fn authenticate_hop(
                     .flatten()
             } else {
                 None
-            };
-            let mut signer = CallbackSigner {
-                callbacks: callbacks.clone(),
-                key_id: id.to_string(),
             };
             match session
                 .authenticate_publickey_with(&hop.username, public_key, hash_alg, &mut signer)
@@ -1237,6 +1891,27 @@ async fn authenticate_hop(
                     continue;
                 }
             }
+        }
+    }
+
+    // 批四外部 ssh-agent：app 金鑰之後、password 之前（OpenSSH
+    // 順序相近）。連不上不直接失敗（password 可能還能過），
+    // 但原因記下來併入最終錯誤。
+    if !authed
+        && params.external_agent
+        && (remaining.is_empty() || remaining.iter().any(|m| m == "publickey"))
+    {
+        match authenticate_external_agent(
+            session,
+            hop,
+            &params.external_agent_socket,
+            &mut remaining,
+        )
+        .await
+        {
+            Ok(true) => authed = true,
+            Ok(false) => auth_detail.push("external agent identities all rejected".into()),
+            Err(e) => auth_detail.push(e),
         }
     }
 
@@ -1261,11 +1936,7 @@ async fn authenticate_hop(
             .authenticate_keyboard_interactive_start(&hop.username, None::<String>)
             .await
         else {
-            return Err(format!(
-                "SSH authentication failed (remaining methods: {})",
-                remaining.join(",")
-            )
-            .into());
+            return Err(auth_failure_message(&remaining, &auth_detail).into());
         };
         loop {
             match response {
@@ -1305,13 +1976,20 @@ async fn authenticate_hop(
     }
 
     if !authed {
-        return Err(format!(
-            "SSH authentication failed (remaining methods: {})",
-            remaining.join(",")
-        )
-        .into());
+        return Err(auth_failure_message(&remaining, &auth_detail).into());
     }
     Ok(())
+}
+
+fn auth_failure_message(remaining: &[String], detail: &[String]) -> String {
+    let mut message = format!(
+        "SSH authentication failed (remaining methods: {})",
+        remaining.join(",")
+    );
+    if !detail.is_empty() {
+        message.push_str(&format!("; {}", detail.join("; ")));
+    }
+    message
 }
 
 /// 連線（批三 jump 多跳）：hops = jump_hosts + 最終目標，逐跳
@@ -1329,6 +2007,7 @@ async fn connect_async(
         Vec<Arc<client::Handle<Handler>>>,
         russh::Channel<client::Msg>,
         RemoteRoutes,
+        AgentProviderSlot,
     ),
     BoxError,
 > {
@@ -1352,7 +2031,7 @@ async fn connect_async(
 
     for (index, hop) in hops.iter().enumerate() {
         let is_final = index + 1 == total;
-        let hop_result: Result<(client::Handle<Handler>, RemoteRoutes), BoxError> = async {
+        let hop_result: Result<(client::Handle<Handler>, RemoteRoutes, AgentProviderSlot), BoxError> = async {
             // russh 0.67 起 Config 為 non-exhaustive，不可用 struct expression。
             let mut config = client::Config::default();
             config.inactivity_timeout = None;
@@ -1362,11 +2041,15 @@ async fn connect_async(
             // 批二：preset / algorithm order / compression / rekey（每跳同設定）。
             apply_connect_options(&mut config, params)?;
             let remote_routes: RemoteRoutes = Arc::new(Mutex::new(Vec::new()));
+            let agent_provider: AgentProviderSlot = Arc::new(Mutex::new(None));
             let handler = Handler {
                 callbacks: callbacks.clone(),
                 hostname: hop.host.clone(),
                 port: hop.port,
                 remote_routes: remote_routes.clone(),
+                agent_provider: agent_provider.clone(),
+                announced_host_keys: Arc::new(Mutex::new(Vec::new())),
+                host_key_is_certificate: false,
             };
             let stream = match &prev {
                 None => {
@@ -1393,12 +2076,12 @@ async fn connect_async(
                 }
             };
             let mut session = client::connect_stream(Arc::new(config), stream, handler).await?;
-            authenticate_hop(&mut session, hop, &callbacks).await?;
-            Ok((session, remote_routes))
+            authenticate_hop(&mut session, hop, &callbacks, params).await?;
+            Ok((session, remote_routes, agent_provider))
         }
         .await;
 
-        let (session, remote_routes) = match hop_result {
+        let (session, remote_routes, agent_provider) = match hop_result {
             Ok(pair) => pair,
             Err(e) => {
                 if total > 1 {
@@ -1446,7 +2129,7 @@ async fn connect_async(
                     return Err(e);
                 }
             };
-            return Ok((session, jump_handles, channel, remote_routes));
+            return Ok((session, jump_handles, channel, remote_routes, agent_provider));
         }
 
         let handle = Arc::new(session);
@@ -1497,6 +2180,9 @@ pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_connect(
     rekey_after_bytes: jlong,
     ip_version: jint,
     jump_hosts: JString,
+    host_key_certificates: jboolean,
+    external_agent: jboolean,
+    external_agent_socket: JString,
     callbacks_obj: JObject,
 ) -> jlong {
     let jump_hosts = match parse_jump_hosts(&jstring(&mut env, &jump_hosts)) {
@@ -1527,6 +2213,9 @@ pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_connect(
         rekey_after_bytes,
         ip_version,
         jump_hosts,
+        host_key_certificates: host_key_certificates != 0,
+        external_agent: external_agent != 0,
+        external_agent_socket: jstring(&mut env, &external_agent_socket),
     };
     let vm = match env.get_java_vm() {
         Ok(vm) => vm,
@@ -1645,21 +2334,30 @@ fn start_session(params: &ConnectParams, callbacks: Arc<dyn Callbacks>) -> Resul
         .build()
         .map_err(|e| format!("tokio runtime failed: {e}"))?;
 
-    let (handle, jump_handles, channel, remote_routes) = runtime
+    let (handle, jump_handles, channel, remote_routes, agent_provider) = runtime
         .block_on(connect_async(params, callbacks.clone()))
         .map_err(|e| format!("russh connect failed: {e}"))?;
 
     let (read_half, write_half) = channel.split();
-    // Main shell channel: PTY/shell requests were sent without waiting
-    // for replies during connect, so no pending-reply queue here.
+    let main_writer = Arc::new(write_half);
+    // Main shell channel pending-reply queue, pre-seeded with two
+    // dummy entries for the PTY + shell replies sent during connect
+    // (replies arrive FIFO), so a later auth-agent-req reply
+    // correlates to its own entry instead of a stale shell reply.
+    let mut seeded = VecDeque::new();
+    for _ in 0..2 {
+        let (tx, _rx) = oneshot::channel::<bool>();
+        seeded.push_back(tx);
+    }
+    let main_pending = Arc::new(tokio::sync::Mutex::new(seeded));
     spawn_channel_reader(
         &runtime,
         read_half,
         callbacks.clone(),
-        None,
+        Some(main_pending.clone()),
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
     );
-    let queue = spawn_writer_queue(&runtime, Arc::new(write_half));
+    let queue = spawn_writer_queue(&runtime, main_writer.clone());
 
     let session = Arc::new(Session {
         runtime,
@@ -1667,6 +2365,10 @@ fn start_session(params: &ConnectParams, callbacks: Arc<dyn Callbacks>) -> Resul
         jump_handles,
         queue,
         remote_routes,
+        agent_provider,
+        main_writer,
+        main_pending,
+        main_request_lock: tokio::sync::Mutex::new(()),
     });
     let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
     sessions().lock().unwrap().insert(id, session);
@@ -1702,6 +2404,7 @@ fn session_close(handle: i64) {
     let session = sessions().lock().unwrap().remove(&handle);
     if let Some(session) = session {
         session.remote_routes.lock().unwrap().clear();
+        *session.agent_provider.lock().unwrap() = None;
         // Drop the runtime off the calling thread; shutdown may block.
         std::thread::spawn(move || {
             let (ack_tx, ack_rx) = oneshot::channel::<()>();
@@ -1727,6 +2430,46 @@ fn session_close(handle: i64) {
 
 fn get_session(handle: i64) -> Option<Arc<Session>> {
     sessions().lock().unwrap().get(&handle).cloned()
+}
+
+/// Agent forwarding (批四): install the provider, then send
+/// auth-agent-req@openssh.com on the main shell channel and block
+/// until the server replies. The provider is installed first so a
+/// server that opens an agent channel immediately finds it; on
+/// rejection/timeout the slot is cleared again. Re-calling replaces
+/// the provider (cbssh enableAgentForwarding shape). Blocks the
+/// calling thread; must not be called from a tokio worker.
+fn request_agent_forwarding(
+    session_id: i64,
+    provider: Arc<dyn AgentProviderCallbacks>,
+) -> Result<(), String> {
+    let session = get_session(session_id)
+        .ok_or_else(|| format!("russh session {session_id} not found (closed?)"))?;
+    *session.agent_provider.lock().unwrap() = Some(provider);
+    let result = session.runtime.block_on(async {
+        let _guard = session.main_request_lock.lock().await;
+        let (tx, rx) = oneshot::channel::<bool>();
+        session.main_pending.lock().await.push_back(tx);
+        if let Err(e) = session.main_writer.agent_forward(true).await {
+            session.main_pending.lock().await.pop_back();
+            return Err(format!("russh agent forwarding request send failed: {e}"));
+        }
+        match tokio::time::timeout(CHANNEL_REQUEST_TIMEOUT, rx).await {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => Err("russh agent forwarding request rejected by server".into()),
+            Ok(Err(_)) => Err(
+                "russh agent forwarding request failed: channel closed before reply".into(),
+            ),
+            Err(_) => {
+                session.main_pending.lock().await.pop_front();
+                Err("russh agent forwarding request timed out waiting for server reply".into())
+            }
+        }
+    });
+    if result.is_err() {
+        *session.agent_provider.lock().unwrap() = None;
+    }
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -2847,6 +3590,37 @@ pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_forwardClose
     forward_close(forward_id);
 }
 
+/// Agent forwarding (批四) JNI: provider object implements
+/// RusshAgentCallbacks (agentIdentities/agentSign); blocks until the
+/// server replies to auth-agent-req, rejection throws.
+#[cfg(feature = "jni")]
+#[no_mangle]
+pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_requestAgentForwarding(
+    mut env: JNIEnv,
+    _this: JObject,
+    handle: jlong,
+    provider_obj: JObject,
+) {
+    let vm = match env.get_java_vm() {
+        Ok(vm) => vm,
+        Err(e) => {
+            throw(&mut env, &format!("get_java_vm failed: {e}"));
+            return;
+        }
+    };
+    let global = match env.new_global_ref(&provider_obj) {
+        Ok(g) => g,
+        Err(e) => {
+            throw(&mut env, &format!("new_global_ref failed: {e}"));
+            return;
+        }
+    };
+    let provider: Arc<dyn AgentProviderCallbacks> = Arc::new(JavaCallbacks { vm, obj: global });
+    if let Err(e) = request_agent_forwarding(handle, provider) {
+        throw(&mut env, &e);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // C ABI entry points (iOS cinterop; see include/cb_russh.h)
 // ---------------------------------------------------------------------------
@@ -2891,6 +3665,14 @@ type CKeyboardInteractive = unsafe extern "C" fn(
     *mut c_char,
     i32,
 ) -> i32;
+/// added/removed entries joined by '\n' (each entry
+/// "algorithm\tbase64blob\tfingerprint\tisCert"); "" = none.
+type COnHostKeysUpdated = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char);
+/// Agent provider (批四): identities entries joined by '\n' written
+/// to out_buf, return length or -1; sign writes the signature blob.
+type CAgentIdentities = unsafe extern "C" fn(*mut c_void, *mut c_char, i32) -> i32;
+type CAgentSign =
+    unsafe extern "C" fn(*mut c_void, *const c_char, *const u8, i32, *mut u8, i32) -> i32;
 
 /// Mirror of CbRusshCallbacks in include/cb_russh.h.
 #[repr(C)]
@@ -2906,6 +3688,56 @@ pub struct CbRusshCallbacks {
     pub public_keys_needed: Option<CPublicKeysNeeded>,
     pub sign_request: Option<CSignRequest>,
     pub keyboard_interactive: Option<CKeyboardInteractive>,
+    pub on_host_keys_updated: Option<COnHostKeysUpdated>,
+}
+
+/// Mirror of CbRusshAgentCallbacks in include/cb_russh.h.
+#[repr(C)]
+pub struct CbRusshAgentCallbacks {
+    pub agent_identities: Option<CAgentIdentities>,
+    pub agent_sign: Option<CAgentSign>,
+}
+
+struct CAgentCallbacks {
+    callbacks: CbRusshAgentCallbacks,
+    user: usize,
+}
+
+impl AgentProviderCallbacks for CAgentCallbacks {
+    fn agent_identities(&self) -> Vec<String> {
+        let Some(f) = self.callbacks.agent_identities else {
+            return Vec::new();
+        };
+        let mut buf = vec![0u8; 65536];
+        let len = unsafe {
+            f(
+                self.user as *mut c_void,
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len() as i32,
+            )
+        };
+        match read_out(&buf, len).and_then(|b| String::from_utf8(b).ok()) {
+            Some(s) if !s.is_empty() => s.split('\n').map(|e| e.to_string()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn agent_sign(&self, key_id: &str, data: &[u8]) -> Option<Vec<u8>> {
+        let f = self.callbacks.agent_sign?;
+        let id = cstr(key_id);
+        let mut buf = vec![0u8; 16384];
+        let len = unsafe {
+            f(
+                self.user as *mut c_void,
+                id.as_ptr(),
+                data.as_ptr(),
+                data.len() as i32,
+                buf.as_mut_ptr(),
+                buf.len() as i32,
+            )
+        };
+        read_out(&buf, len)
+    }
 }
 
 struct CCallbacks {
@@ -3134,6 +3966,20 @@ impl Callbacks for CCallbacks {
         }
         Some(answers.split('\u{1e}').map(|a| a.to_string()).collect())
     }
+
+    fn on_host_keys_updated(&self, added: &[String], removed: &[String]) {
+        if let Some(f) = self.callbacks.on_host_keys_updated {
+            let added_c = cstr(&added.join("\n"));
+            let removed_c = cstr(&removed.join("\n"));
+            unsafe {
+                f(
+                    self.user as *mut c_void,
+                    added_c.as_ptr(),
+                    removed_c.as_ptr(),
+                )
+            }
+        }
+    }
 }
 
 unsafe fn c_string(ptr: *const c_char) -> String {
@@ -3168,6 +4014,9 @@ pub unsafe extern "C" fn cb_russh_connect(
     rekey_after_bytes: i64,
     ip_version: i32,
     jump_hosts: *const c_char,
+    host_key_certificates: i32,
+    external_agent: i32,
+    external_agent_socket: *const c_char,
     callbacks: *const CbRusshCallbacks,
     user: *mut c_void,
     err_buf: *mut c_char,
@@ -3200,6 +4049,9 @@ pub unsafe extern "C" fn cb_russh_connect(
                 return -1;
             }
         },
+        host_key_certificates: host_key_certificates != 0,
+        external_agent: external_agent != 0,
+        external_agent_socket: c_string(external_agent_socket),
     };
     if callbacks.is_null() {
         write_err(err_buf, err_cap, "cb_russh_connect: callbacks is null");
@@ -3219,6 +4071,7 @@ pub unsafe extern "C" fn cb_russh_connect(
         public_keys_needed: (*callbacks).public_keys_needed,
         sign_request: (*callbacks).sign_request,
         keyboard_interactive: (*callbacks).keyboard_interactive,
+        on_host_keys_updated: (*callbacks).on_host_keys_updated,
     };
     let callbacks: Arc<dyn Callbacks> = Arc::new(CCallbacks {
         callbacks: table,
@@ -3612,6 +4465,43 @@ pub extern "C" fn cb_russh_forward_close(forward_id: i64) {
     forward_close(forward_id);
 }
 
+/// Agent forwarding (批四) C ABI: install the provider and send
+/// auth-agent-req on the main channel, blocking until the server
+/// replies. Success returns 0; failure returns -1 + err_buf.
+/// The callbacks table is copied; `user` must stay valid until the
+/// session closes (agent channels may arrive at any time).
+///
+/// # Safety
+/// All pointers must follow include/cb_russh.h.
+#[no_mangle]
+pub unsafe extern "C" fn cb_russh_request_agent_forwarding(
+    handle: i64,
+    callbacks: *const CbRusshAgentCallbacks,
+    user: *mut c_void,
+    err_buf: *mut c_char,
+    err_cap: i32,
+) -> i32 {
+    if callbacks.is_null() {
+        write_err(err_buf, err_cap, "cb_russh_request_agent_forwarding: callbacks is null");
+        return -1;
+    }
+    let table = CbRusshAgentCallbacks {
+        agent_identities: (*callbacks).agent_identities,
+        agent_sign: (*callbacks).agent_sign,
+    };
+    let provider: Arc<dyn AgentProviderCallbacks> = Arc::new(CAgentCallbacks {
+        callbacks: table,
+        user: user as usize,
+    });
+    match request_agent_forwarding(handle, provider) {
+        Ok(()) => 0,
+        Err(e) => {
+            write_err(err_buf, err_cap, &e);
+            -1
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3638,6 +4528,9 @@ mod tests {
             rekey_after_bytes: -1,
             ip_version: 0,
             jump_hosts: Vec::new(),
+            host_key_certificates: false,
+            external_agent: false,
+            external_agent_socket: String::new(),
         }
     }
 
@@ -3714,13 +4607,14 @@ mod tests {
         p.cipher_order = "none".into();
         assert!(apply_connect_options(&mut config, &p).is_err());
 
+        // Unknown certificate base algorithm still errors.
         let mut config = client::Config::default();
         p.cipher_order = String::new();
-        p.host_key_order = "ssh-ed25519-cert-v01@openssh.com".into();
+        p.host_key_order = "no-such-cert-v01@openssh.com".into();
         let err = apply_connect_options(&mut config, &p)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("HOSTKEY_CERTIFICATE"), "{err}");
+        assert!(err.contains("unknown host key algorithm"), "{err}");
 
         let mut config = client::Config::default();
         p.host_key_order = String::new();
@@ -3882,6 +4776,173 @@ mod tests {
         p.compression = false;
         apply_connect_options(&mut config, &p).unwrap();
         assert_eq!(config.preferred.compression[0].as_ref(), "none");
+    }
+    #[test]
+    fn host_key_certificate_order_and_opt_in() {
+        // Default: no certificate advertisement.
+        let mut config = client::Config::default();
+        let mut p = params();
+        apply_connect_options(&mut config, &p).unwrap();
+        assert!(config.preferred.host_key_certificates.is_empty());
+
+        // Cert name in algorithm order: cert list set, plain list
+        // falls back to the cert base algorithm.
+        let mut config = client::Config::default();
+        p.host_key_order = "ssh-ed25519-cert-v01@openssh.com".into();
+        apply_connect_options(&mut config, &p).unwrap();
+        assert_eq!(config.preferred.host_key_certificates.len(), 1);
+        assert_eq!(
+            config.preferred.host_key_certificates[0].to_certificate_type(),
+            "ssh-ed25519-cert-v01@openssh.com"
+        );
+        assert_eq!(config.preferred.key.len(), 1);
+        assert_eq!(config.preferred.key[0].to_string(), "ssh-ed25519");
+
+        // Mixed order keeps plain and cert lists separate, in order.
+        let mut config = client::Config::default();
+        p.host_key_order =
+            "rsa-sha2-512-cert-v01@openssh.com,ssh-ed25519,ecdsa-sha2-nistp256-cert-v01@openssh.com"
+                .into();
+        apply_connect_options(&mut config, &p).unwrap();
+        assert_eq!(config.preferred.key.len(), 1);
+        assert_eq!(config.preferred.host_key_certificates.len(), 2);
+        assert_eq!(
+            config.preferred.host_key_certificates[0].to_string(),
+            "rsa-sha2-512"
+        );
+
+        // Opt-in flag without order: cert variants of the whole
+        // plain list (preset DEFAULT here).
+        let mut config = client::Config::default();
+        p.host_key_order = String::new();
+        p.crypto_preset = "DEFAULT".into();
+        p.host_key_certificates = true;
+        apply_connect_options(&mut config, &p).unwrap();
+        assert_eq!(
+            config.preferred.host_key_certificates.len(),
+            config.preferred.key.len()
+        );
+        assert!(!config.preferred.host_key_certificates.is_empty());
+    }
+
+    struct TestAgentProvider {
+        identities: Vec<String>,
+    }
+
+    impl AgentProviderCallbacks for TestAgentProvider {
+        fn agent_identities(&self) -> Vec<String> {
+            self.identities.clone()
+        }
+        fn agent_sign(&self, key_id: &str, data: &[u8]) -> Option<Vec<u8>> {
+            if key_id == "key-1" {
+                let mut blob = Vec::new();
+                ssh_string(&mut blob, b"ssh-ed25519");
+                ssh_string(&mut blob, data);
+                Some(blob)
+            } else {
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn agent_relay_identities_sign_and_failure() {
+        let key_blob = {
+            let mut blob = Vec::new();
+            ssh_string(&mut blob, b"ssh-ed25519");
+            ssh_string(&mut blob, &[7u8; 32]);
+            blob
+        };
+        let provider = TestAgentProvider {
+            identities: vec![format!(
+                "key-1\tssh-ed25519\t{}\tPLAIN\tsmoke comment",
+                base64_nopad(&key_blob)
+            )],
+        };
+        let mut known = Vec::new();
+
+        // Identities answer: type 12, count 1, blob + comment.
+        let reply = agent_reply(&provider, &mut known, &[agent_msg::REQUEST_IDENTITIES]);
+        assert_eq!(reply[0], agent_msg::IDENTITIES_ANSWER);
+        assert_eq!(u32::from_be_bytes(reply[1..5].try_into().unwrap()), 1);
+        let mut pos = 5;
+        assert_eq!(read_ssh_string(&reply, &mut pos).unwrap(), &key_blob[..]);
+        assert_eq!(read_ssh_string(&reply, &mut pos).unwrap(), b"smoke comment");
+
+        // Sign request for the known blob: type 14 + signature blob.
+        let mut request = vec![agent_msg::SIGN_REQUEST];
+        ssh_string(&mut request, &key_blob);
+        ssh_string(&mut request, b"data-to-sign");
+        request.extend_from_slice(&0u32.to_be_bytes());
+        let reply = agent_reply(&provider, &mut known, &request);
+        assert_eq!(reply[0], agent_msg::SIGN_RESPONSE);
+        let mut pos = 1;
+        let signature = read_ssh_string(&reply, &mut pos).unwrap();
+        let mut sig_pos = 0;
+        assert_eq!(
+            read_ssh_string(signature, &mut sig_pos).unwrap(),
+            b"ssh-ed25519"
+        );
+        assert_eq!(
+            read_ssh_string(signature, &mut sig_pos).unwrap(),
+            b"data-to-sign"
+        );
+
+        // Unknown key blob, add-identity and extension: failure.
+        let mut request = vec![agent_msg::SIGN_REQUEST];
+        ssh_string(&mut request, b"unknown-blob");
+        ssh_string(&mut request, b"data");
+        request.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(
+            agent_reply(&provider, &mut known, &request),
+            vec![agent_msg::FAILURE]
+        );
+        assert_eq!(agent_reply(&provider, &mut known, &[17]), vec![agent_msg::FAILURE]);
+        assert_eq!(agent_reply(&provider, &mut known, &[27]), vec![agent_msg::FAILURE]);
+        assert_eq!(agent_reply(&provider, &mut known, &[]), vec![agent_msg::FAILURE]);
+    }
+
+    #[test]
+    fn host_keys_diff_added_removed() {
+        let key_a = russh::keys::PrivateKey::random(
+            &mut rand::rng(),
+            russh::keys::Algorithm::Ed25519,
+        )
+        .unwrap()
+        .public_key()
+        .clone();
+        let key_b = russh::keys::PrivateKey::random(
+            &mut rand::rng(),
+            russh::keys::Algorithm::Ed25519,
+        )
+        .unwrap()
+        .public_key()
+        .clone();
+
+        // First announcement: everything added.
+        let (added, removed) = host_keys_diff(&[], &[key_a.clone()]);
+        assert_eq!(added.len(), 1);
+        assert!(removed.is_empty());
+        assert!(added[0].starts_with("ssh-ed25519\t"));
+        assert!(added[0].contains("\tSHA256:"));
+
+        // Rotation: b added, a removed.
+        let (added, removed) = host_keys_diff(&[key_a.clone()], &[key_b.clone()]);
+        assert_eq!(added.len(), 1);
+        assert_eq!(removed.len(), 1);
+        assert_ne!(added[0], removed[0]);
+
+        // Same announcement again: no diff.
+        let (added, removed) = host_keys_diff(&[key_a.clone()], &[key_a]);
+        assert!(added.is_empty() && removed.is_empty());
+    }
+
+    #[test]
+    fn base64_round_trip() {
+        for data in [&b""[..], b"f", b"fo", b"foo", b"foob", &[0xffu8; 32][..]] {
+            assert_eq!(base64_decode(&base64_nopad(data)).unwrap(), data);
+        }
+        assert!(base64_decode("not!base64").is_none());
     }
 }
 

@@ -14,7 +14,14 @@
  *   寫入 UTF-8 bytes 並回傳長度；回傳 -1 表示放棄/無資料。
  *   buffer 不足時 callback 應回傳 -1（不截斷密碼/簽名）。
  * - public_keys_needed 每筆格式 "id\talgorithm\tbase64blob\tkind"，
- *   多筆以 '\n' 分隔（與 JNI 版相同）。
+ *   多筆以 '\n' 分隔（與 JNI 版相同）。kind=CERTIFICATE 時 blob 為
+ *   OpenSSH certificate（algorithm 為 *-cert-v01@openssh.com），
+ *   簽名同樣經 sign_request 外包（批四 AUTH_CERTIFICATE）。
+ * - on_host_keys_updated（批四 HOSTKEY_UPDATE_LEARNING）：server 以
+ *   hostkeys-00@openssh.com 宣告新 host key、且 ffi 已向 server
+ *   prove 驗證通過後才回報；added/removed 每筆
+ *   "algorithm\tbase64blob\tfingerprint_sha256\tis_cert"，多筆以
+ *   '\n' 分隔，"" = 無。
  * - keyboard_interactive 的 prompts 以 0x1E（record separator）分隔，
  *   echo 為等長的 '1'/'0' 字串；answers 同樣以 0x1E 分隔寫回。
  * - auth_methods 以 '\n' 分隔。
@@ -54,7 +61,26 @@ typedef struct CbRusshCallbacks {
     int32_t (*keyboard_interactive)(void *user, const char *hostname, const char *name,
                                     const char *instruction, const char *prompts_joined,
                                     const char *echo_flags, char *out_buf, int32_t out_cap);
+    void (*on_host_keys_updated)(void *user, const char *added_joined,
+                                 const char *removed_joined);
 } CbRusshCallbacks;
+
+/*
+ * Agent forwarding provider（批四 AGENT_FORWARDING）：
+ * - agent_identities 每筆 "id\talgorithm\tbase64blob\tkind\tcomment"
+ *   以 '\n' 分隔寫入 out_buf（comment 可省略；kind PLAIN/CERTIFICATE），
+ *   回傳長度，-1/0 = 無 identity。
+ * - agent_sign 以 key_id 請 app 簽 data，回傳 SSH signature blob
+ *   長度，-1 = 拒絕簽名（relay 回 agent failure）。
+ * 只服務 identities/sign；add/remove/lock/extension 請求一律
+ * agent failure（對齊 cbssh provider 形狀）。
+ */
+typedef struct CbRusshAgentCallbacks {
+    int32_t (*agent_identities)(void *user, char *out_buf, int32_t out_cap);
+    int32_t (*agent_sign)(void *user, const char *key_id,
+                          const uint8_t *data, int32_t data_len,
+                          uint8_t *out_buf, int32_t out_cap);
+} CbRusshAgentCallbacks;
 
 /*
  * 連線並開 PTY shell channel，阻塞到認證與 channel 建立完成。
@@ -81,6 +107,21 @@ typedef struct CbRusshCallbacks {
  * "" = 無 jump。逐跳 connect_stream（後續跳走前一跳 direct-tcpip
  * channel）+ 獨立認證/host key 驗證（回呼以該跳 hostname 區分），
  * 失敗錯誤歸因第幾跳（jump hop k/N）。上限 32 跳。
+ *
+ * 批四認證補完：
+ * - host_key_order 可含 *-cert-v01@openssh.com 名稱（HOSTKEY_
+ *   CERTIFICATE）；cert 名稱廣告在 plain 名稱之前，只給 cert 名稱
+ *   時 plain 清單用 cert 的 base 演算法（cert 優先、plain fallback，
+ *   非 cert-only 強制）。host_key_certificates != 0 時把 plain 清單
+ *   整份衍生 cert 變體廣告。兩者皆無不廣告 cert（預設，對齊 cbssh）。
+ *   協商到 cert 時 verify_host_key 的 algorithm 為 cert 名稱、
+ *   openssh_key 為完整 certificate、fingerprint 為 cert blob 的
+ *   SHA256、is_certificate=1；CA 信任/validity/principal 由 app
+ *   在 callback 判斷（ffi 不代驗）。
+ * - external_agent != 0 時以外部 ssh-agent 認證（app 金鑰後、
+ *   password 前，含 cert identity）：unix 走 external_agent_socket
+ *   UDS（"" = SSH_AUTH_SOCK），Windows 走 named pipe（"" = Pageant）。
+ *   Android/iOS 無外部 agent，Kotlin 層明確擋下不進到這裡。
  */
 int64_t cb_russh_connect(const char *host, int32_t port, const char *username,
                          const char *term, int32_t columns, int32_t rows,
@@ -92,6 +133,9 @@ int64_t cb_russh_connect(const char *host, int32_t port, const char *username,
                          const char *compression_order,
                          int64_t rekey_after_ms, int64_t rekey_after_bytes,
                          int32_t ip_version, const char *jump_hosts,
+                         int32_t host_key_certificates,
+                         int32_t external_agent,
+                         const char *external_agent_socket,
                          const CbRusshCallbacks *callbacks, void *user,
                          char *err_buf, int32_t err_cap);
 
@@ -168,6 +212,19 @@ int64_t cb_russh_forward_dynamic(int64_t handle, const char *bind_address,
                                  int32_t bind_port, int32_t *out_bound_port,
                                  char *err_buf, int32_t err_cap);
 void cb_russh_forward_close(int64_t forward_id);
+
+/*
+ * Agent forwarding（批四）：裝 provider 後在主 shell channel 送
+ * auth-agent-req@openssh.com，阻塞到 server 回覆；成功回 0，
+ * 被拒/逾時回 -1 + err_buf（provider 槽同時清除）。server 之後開
+ * auth-agent channel 時由 ffi relay identities/sign 給 provider。
+ * callbacks 表會被複製，user 指標須有效到 session close 為止。
+ * 重複呼叫取代 provider。
+ */
+int32_t cb_russh_request_agent_forwarding(int64_t handle,
+                                          const CbRusshAgentCallbacks *callbacks,
+                                          void *user,
+                                          char *err_buf, int32_t err_cap);
 
 #ifdef __cplusplus
 }

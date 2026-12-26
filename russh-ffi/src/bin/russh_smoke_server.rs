@@ -1,5 +1,20 @@
 //! Minimal russh SSH server for CI smoke tests.
-//! Usage: russh_smoke_server <port>
+//! Usage: russh_smoke_server <port> [cert-dir]
+//!
+//! With cert-dir (批四 certificate mode): deterministic test-only
+//! Ed25519 CA/host/user keys (fixed seeds below, smoke only, never
+//! real credentials), host certificate for principals
+//! 127.0.0.1/localhost, and certificate-only user auth (password /
+//! keyboard-interactive / plain publickey all rejected, so a passing
+//! login proves the certificate path). Material for the client is
+//! written into cert-dir: user_key (OpenSSH private), user_key.pub,
+//! user_key-cert.pub, ca.pub, host_key-cert.pub, user_seed.hex.
+//! Exec "agent-sign" (both modes) opens an agent channel to the
+//! client, lists identities, requests a signature over
+//! "smoke-agent-data" and verifies it for Ed25519 identities:
+//! SMOKE-AGENT-IDENTITIES:<n> then SMOKE-AGENT-SIGN-OK, or
+//! SMOKE-AGENT-SIGN-UNVERIFIED:<algo> for other algorithms (iOS
+//! dummy signer), or SMOKE-AGENT-UNAVAILABLE when no agent channel.
 //! Accepts user "demo" / password "smoke-pass" (password and
 //! keyboard-interactive), any publickey, PTY + shell, echoes input
 //! prefixed with "SMOKE-ECHO:" and greets with "SMOKE-OK".
@@ -19,13 +34,19 @@ use russh::server::{Auth, ChannelOpenHandle, Msg, Response, Server as _, Session
 use russh::{Channel, ChannelId, Pty};
 use tokio::net::{TcpListener, TcpStream};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct SmokeServer {
     forwards: Arc<std::sync::Mutex<HashMap<u32, tokio::task::JoinHandle<()>>>>,
+    /// Certificate mode: only certificate auth for user "demo".
+    cert_mode: bool,
+    /// Trusted user-cert CA fingerprint (SHA256:...), cert mode only.
+    trusted_ca_fingerprint: Option<String>,
 }
 
 struct SmokeHandler {
     forwards: Arc<std::sync::Mutex<HashMap<u32, tokio::task::JoinHandle<()>>>>,
+    cert_mode: bool,
+    trusted_ca_fingerprint: Option<String>,
     // russh server 對每個 channel 同時送 ChannelMsg::Data 與呼叫
     // handler.data()；echo 只能對 session channel 做，否則會污染
     // direct-tcpip（jump/forwarding）的串流。
@@ -38,6 +59,8 @@ impl russh::server::Server for SmokeServer {
     fn new_client(&mut self, _peer: Option<std::net::SocketAddr>) -> SmokeHandler {
         SmokeHandler {
             forwards: self.forwards.clone(),
+            cert_mode: self.cert_mode,
+            trusted_ca_fingerprint: self.trusted_ca_fingerprint.clone(),
             session_channels: HashSet::new(),
             envs: HashMap::new(),
         }
@@ -51,7 +74,7 @@ impl russh::server::Handler for SmokeHandler {
     type Error = russh::Error;
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
-        if user == "demo" && password == "smoke-pass" {
+        if !self.cert_mode && user == "demo" && password == "smoke-pass" {
             Ok(Auth::Accept)
         } else {
             Ok(Auth::reject())
@@ -64,7 +87,7 @@ impl russh::server::Handler for SmokeHandler {
         _submethods: &str,
         response: Option<Response<'_>>,
     ) -> Result<Auth, Self::Error> {
-        if user != "demo" {
+        if self.cert_mode || user != "demo" {
             return Ok(Auth::reject());
         }
         match response {
@@ -89,7 +112,49 @@ impl russh::server::Handler for SmokeHandler {
         _user: &str,
         _key: russh::server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
-        Ok(Auth::Accept)
+        // Certificate mode rejects plain keys so only the
+        // certificate path can log in.
+        if self.cert_mode {
+            Ok(Auth::reject())
+        } else {
+            Ok(Auth::Accept)
+        }
+    }
+
+    async fn auth_openssh_certificate(
+        &mut self,
+        user: &str,
+        certificate: &russh::keys::Certificate,
+    ) -> Result<Auth, Self::Error> {
+        // russh already checked cert type/validity/CA signature over
+        // the cert and private-key ownership; the handler checks the
+        // trusted CA, principal and critical options.
+        let ca_fingerprint = russh::keys::PublicKey::new(
+            certificate.signature_key().clone(),
+            "",
+        )
+        .fingerprint(russh::keys::HashAlg::Sha256)
+        .to_string();
+        let trusted = self
+            .trusted_ca_fingerprint
+            .as_deref()
+            .is_some_and(|expected| expected == ca_fingerprint);
+        if user == "demo"
+            && trusted
+            && certificate
+                .valid_principals()
+                .iter()
+                .any(|principal| principal == "demo")
+            && certificate.critical_options().is_empty()
+        {
+            Ok(Auth::Accept)
+        } else {
+            eprintln!(
+                "smoke server: certificate auth rejected user={user} ca={ca_fingerprint} principals={:?}",
+                certificate.valid_principals()
+            );
+            Ok(Auth::reject())
+        }
     }
 
     async fn channel_open_session(
@@ -164,6 +229,15 @@ impl russh::server::Handler for SmokeHandler {
     ) -> Result<(), Self::Error> {
         let _ = session.channel_success(channel);
         let command = String::from_utf8_lossy(data).into_owned();
+        if command == "agent-sign" {
+            // Spawn: opening the agent channel from inside the
+            // handler would deadlock the session loop.
+            let handle = session.handle();
+            tokio::spawn(async move {
+                agent_sign_exec(handle, channel).await;
+            });
+            return Ok(());
+        }
         if command == "signal-wait" {
             // Stay open; the signal handler finishes this channel.
             session.data(channel, "SMOKE-WAITING\r\n".as_bytes().to_vec())?;
@@ -327,23 +401,274 @@ impl russh::server::Handler for SmokeHandler {
     }
 }
 
+fn ssh_string(out: &mut Vec<u8>, data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(data);
+}
+
+fn read_ssh_string<'a>(data: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let len = u32::from_be_bytes(data.get(*pos..*pos + 4)?.try_into().ok()?) as usize;
+    *pos += 4;
+    let value = data.get(*pos..*pos + len)?;
+    *pos += len;
+    Some(value)
+}
+
+async fn read_agent_frame(
+    channel: &mut Channel<Msg>,
+    buffer: &mut Vec<u8>,
+) -> Option<Vec<u8>> {
+    loop {
+        if buffer.len() >= 4 {
+            let len = u32::from_be_bytes(buffer[..4].try_into().unwrap()) as usize;
+            if buffer.len() >= 4 + len {
+                let frame = buffer[4..4 + len].to_vec();
+                buffer.drain(..4 + len);
+                return Some(frame);
+            }
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(10), channel.wait()).await {
+            Ok(Some(russh::ChannelMsg::Data { data })) => buffer.extend_from_slice(&data),
+            Ok(Some(_)) => continue,
+            _ => return None,
+        }
+    }
+}
+
+/// Exec "agent-sign": ask the client's forwarded agent to sign
+/// "smoke-agent-data" with its first identity and verify Ed25519.
+async fn agent_sign_exec(handle: russh::server::Handle, channel: ChannelId) {
+    let mut out = String::new();
+    let result: Result<String, String> = async {
+        let mut agent = handle
+            .channel_open_agent()
+            .await
+            .map_err(|_| "SMOKE-AGENT-UNAVAILABLE".to_string())?;
+        let mut buffer: Vec<u8> = Vec::new();
+        // Request identities (11).
+        let mut frame = Vec::new();
+        ssh_string(&mut frame, &[11]);
+        agent
+            .data(std::io::Cursor::new(frame))
+            .await
+            .map_err(|e| format!("agent identities send failed: {e:?}"))?;
+        let reply = read_agent_frame(&mut agent, &mut buffer)
+            .await
+            .ok_or("agent identities reply missing")?;
+        if reply.first() != Some(&12) {
+            return Err(format!("agent identities reply type {:?}", reply.first()));
+        }
+        let count = u32::from_be_bytes(
+            reply
+                .get(1..5)
+                .ok_or("agent identities reply truncated")?
+                .try_into()
+                .unwrap(),
+        );
+        out.push_str(&format!("SMOKE-AGENT-IDENTITIES:{count}\r\n"));
+        if count == 0 {
+            return Err("agent has no identities".into());
+        }
+        let mut pos = 5;
+        let key_blob = read_ssh_string(&reply, &mut pos)
+            .ok_or("agent identity blob truncated")?
+            .to_vec();
+        let mut blob_pos = 0;
+        let algo = String::from_utf8_lossy(
+            read_ssh_string(&key_blob, &mut blob_pos).ok_or("agent identity algo truncated")?,
+        )
+        .into_owned();
+        // Sign request (13): key blob, data, flags.
+        let mut request = vec![13u8];
+        ssh_string(&mut request, &key_blob);
+        ssh_string(&mut request, b"smoke-agent-data");
+        request.extend_from_slice(&0u32.to_be_bytes());
+        let mut frame = Vec::new();
+        ssh_string(&mut frame, &request);
+        agent
+            .data(std::io::Cursor::new(frame))
+            .await
+            .map_err(|e| format!("agent sign send failed: {e:?}"))?;
+        let reply = read_agent_frame(&mut agent, &mut buffer)
+            .await
+            .ok_or("agent sign reply missing")?;
+        if reply.first() != Some(&14) {
+            return Err(format!("agent sign reply type {:?}", reply.first()));
+        }
+        let mut pos = 1;
+        let signature_blob = read_ssh_string(&reply, &mut pos)
+            .ok_or("agent signature truncated")?
+            .to_vec();
+        let _ = agent.eof().await;
+        let _ = agent.close().await;
+        if algo != "ssh-ed25519" {
+            return Ok(format!("SMOKE-AGENT-SIGN-UNVERIFIED:{algo}"));
+        }
+        // Verify: key blob = string("ssh-ed25519") + string(pubkey),
+        // signature blob = string("ssh-ed25519") + string(signature).
+        let pubkey = read_ssh_string(&key_blob, &mut blob_pos)
+            .ok_or("agent identity pubkey truncated")?;
+        let mut sig_pos = 0;
+        let _sig_algo = read_ssh_string(&signature_blob, &mut sig_pos)
+            .ok_or("agent signature algo truncated")?;
+        let signature = read_ssh_string(&signature_blob, &mut sig_pos)
+            .ok_or("agent signature bytes truncated")?;
+        let verifying = ed25519_dalek::VerifyingKey::from_bytes(
+            pubkey.try_into().map_err(|_| "agent pubkey length")?,
+        )
+        .map_err(|_| "agent pubkey invalid")?;
+        let signature = ed25519_dalek::Signature::from_bytes(
+            signature.try_into().map_err(|_| "agent signature length")?,
+        );
+        use ed25519_dalek::Verifier as _;
+        verifying
+            .verify(b"smoke-agent-data", &signature)
+            .map_err(|_| "agent signature verification failed")?;
+        Ok("SMOKE-AGENT-SIGN-OK".to_string())
+    }
+    .await;
+    match result {
+        Ok(marker) => out.push_str(&format!("{marker}\r\n")),
+        Err(message) if message.starts_with("SMOKE-AGENT-") => {
+            out.push_str(&format!("{message}\r\n"))
+        }
+        Err(message) => out.push_str(&format!("SMOKE-AGENT-ERROR:{message}\r\n")),
+    }
+    let _ = handle.data(channel, out.into_bytes()).await;
+    let _ = handle.exit_status_request(channel, 0).await;
+    let _ = handle.eof(channel).await;
+    let _ = handle.close(channel).await;
+}
+
+/// Deterministic test-only certificate material (fixed seeds; smoke
+/// only). Determinism lets Android/iOS tests embed the user
+/// certificate and seed while the host server regenerates the same
+/// CA/host/user keys every run.
+struct CertMaterial {
+    host_key: russh::keys::PrivateKey,
+    host_certificate: russh::keys::Certificate,
+    ca_fingerprint: String,
+    files: Vec<(&'static str, String)>,
+}
+
+fn keypair_from_seed(seed_byte: u8) -> russh::keys::PrivateKey {
+    let keypair =
+        russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[seed_byte; 32]);
+    russh::keys::PrivateKey::new(
+        russh::keys::ssh_key::private::KeypairData::Ed25519(keypair),
+        "russh-smoke-test-only",
+    )
+    .expect("smoke private key")
+}
+
+fn build_cert_material() -> CertMaterial {
+    use russh::keys::ssh_key::certificate::{Builder, CertType};
+    // Test-only fixed seeds (CA/host/user). Never real credentials.
+    let ca_key = keypair_from_seed(0xC1);
+    let host_key = keypair_from_seed(0x40);
+    let user_key = keypair_from_seed(0x55);
+    let valid_after = 0u64;
+    let valid_before = 4_102_444_800u64; // 2100-01-01
+
+    let mut host_builder = Builder::new_with_random_nonce(
+        &mut rand::rng(),
+        host_key.public_key().key_data().clone(),
+        valid_after,
+        valid_before,
+    )
+    .expect("host cert builder");
+    host_builder.serial(1).expect("serial");
+    host_builder.cert_type(CertType::Host).expect("cert type");
+    host_builder.key_id("russh-smoke-host").expect("key id");
+    host_builder.valid_principal("127.0.0.1").expect("principal");
+    host_builder.valid_principal("localhost").expect("principal");
+    let host_certificate = host_builder.sign(&ca_key).expect("host cert sign");
+
+    let mut user_builder = Builder::new_with_random_nonce(
+        &mut rand::rng(),
+        user_key.public_key().key_data().clone(),
+        valid_after,
+        valid_before,
+    )
+    .expect("user cert builder");
+    user_builder.serial(2).expect("serial");
+    user_builder.cert_type(CertType::User).expect("cert type");
+    user_builder.key_id("russh-smoke-user").expect("key id");
+    user_builder.valid_principal("demo").expect("principal");
+    let user_certificate = user_builder.sign(&ca_key).expect("user cert sign");
+
+    let ca_fingerprint = ca_key
+        .public_key()
+        .fingerprint(russh::keys::HashAlg::Sha256)
+        .to_string();
+    let files = vec![
+        (
+            "user_key",
+            user_key
+                .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+                .expect("user key openssh")
+                .to_string(),
+        ),
+        (
+            "user_key.pub",
+            user_key.public_key().to_openssh().expect("user pub"),
+        ),
+        (
+            "user_key-cert.pub",
+            user_certificate.to_openssh().expect("user cert"),
+        ),
+        ("ca.pub", ca_key.public_key().to_openssh().expect("ca pub")),
+        (
+            "host_key-cert.pub",
+            host_certificate.to_openssh().expect("host cert"),
+        ),
+        ("user_seed.hex", "55".repeat(32)),
+    ];
+    CertMaterial {
+        host_key,
+        host_certificate,
+        ca_fingerprint,
+        files,
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let port: u16 = std::env::args()
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(2222);
+    let cert_dir = std::env::args().nth(2);
     // russh 0.67 起 Config 為 non-exhaustive，不可用 struct expression。
     let mut config = russh::server::Config::default();
     config.auth_rejection_time = std::time::Duration::from_millis(100);
     config.auth_rejection_time_initial = Some(std::time::Duration::from_millis(0));
-    config.keys = vec![
-        russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
-            .expect("host key"),
-    ];
+    let mut server = SmokeServer::default();
+    match &cert_dir {
+        Some(dir) => {
+            let material = build_cert_material();
+            std::fs::create_dir_all(dir).expect("cert dir");
+            for (name, contents) in &material.files {
+                std::fs::write(format!("{dir}/{name}"), contents).expect("write cert material");
+            }
+            config.keys = vec![material.host_key];
+            config.certificates = vec![material.host_certificate];
+            server.cert_mode = true;
+            server.trusted_ca_fingerprint = Some(material.ca_fingerprint);
+            println!("SMOKE-SERVER-CERT-MODE {dir}");
+        }
+        None => {
+            config.keys = vec![
+                russh::keys::PrivateKey::random(
+                    &mut rand::rng(),
+                    russh::keys::Algorithm::Ed25519,
+                )
+                .expect("host key"),
+            ];
+        }
+    }
     let socket = TcpListener::bind(("0.0.0.0", port)).await.expect("bind");
     println!("SMOKE-SERVER-LISTENING {port}");
-    let mut server = SmokeServer::default();
     server
         .run_on_socket(Arc::new(config), &socket)
         .await

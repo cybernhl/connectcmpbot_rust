@@ -1265,9 +1265,11 @@ dependencies = [
 name = "russh-ffi"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "jni",
  "rand",
  "russh",
+ "sha2",
  "tokio",
 ]
 

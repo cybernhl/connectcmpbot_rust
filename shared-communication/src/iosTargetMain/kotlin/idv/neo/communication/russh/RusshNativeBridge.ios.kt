@@ -2,6 +2,7 @@
 
 package idv.neo.communication.russh
 
+import idv.neo.communication.russh.cinterop.CbRusshAgentCallbacks
 import idv.neo.communication.russh.cinterop.CbRusshCallbacks
 import idv.neo.communication.russh.cinterop.CbRusshChannelCallbacks
 import idv.neo.communication.russh.cinterop.cb_russh_channel_close
@@ -21,6 +22,7 @@ import idv.neo.communication.russh.cinterop.cb_russh_forward_dynamic
 import idv.neo.communication.russh.cinterop.cb_russh_forward_local
 import idv.neo.communication.russh.cinterop.cb_russh_forward_remote
 import idv.neo.communication.russh.cinterop.cb_russh_open_channel
+import idv.neo.communication.russh.cinterop.cb_russh_request_agent_forwarding
 import idv.neo.communication.russh.cinterop.cb_russh_resize
 import idv.neo.communication.russh.cinterop.cb_russh_write
 import kotlinx.cinterop.ByteVar
@@ -74,6 +76,9 @@ internal class CinteropRusshNativeBridge : RusshNativeBridge {
         rekeyAfterBytes: Long,
         ipVersion: Int,
         jumpHosts: String,
+        hostKeyCertificates: Boolean,
+        externalAgent: Boolean,
+        externalAgentSocket: String,
         callbacks: RusshNativeCallbacks,
     ): Long = memScoped {
         val holder = CallbackHolder(callbacks)
@@ -172,6 +177,14 @@ internal class CinteropRusshNativeBridge : RusshNativeBridge {
             ) ?: return@staticCFunction -1
             writeToBuffer(answers.joinToString("\u001E").encodeToByteArray(), outBuf, outCap)
         }
+        table.on_host_keys_updated = staticCFunction { user, addedJoined, removedJoined ->
+            fun split(joined: String?): Array<String> =
+                if (joined.isNullOrEmpty()) emptyArray() else joined.split('\n').toTypedArray()
+            holderOf(user).callbacks.onHostKeysUpdated(
+                split(addedJoined?.toKString()),
+                split(removedJoined?.toKString()),
+            )
+        }
 
         val errBuf = allocArray<ByteVar>(ERR_BUF_SIZE)
         errBuf[0] = 0.toByte()
@@ -196,6 +209,9 @@ internal class CinteropRusshNativeBridge : RusshNativeBridge {
             rekeyAfterBytes,
             ipVersion,
             jumpHosts.cstr,
+            if (hostKeyCertificates) 1 else 0,
+            if (externalAgent) 1 else 0,
+            externalAgentSocket.cstr,
             table.ptr,
             stableRef.asCPointer(),
             errBuf,
@@ -412,6 +428,46 @@ internal class CinteropRusshNativeBridge : RusshNativeBridge {
         cb_russh_forward_close(forwardId)
     }
 
+    // ---- Agent forwarding（批四）：provider callback 表 + StableRef ----
+    // Rust 沒有「provider 不再被呼叫」的訊號（agent channel 可隨時
+    // 來），StableRef 不釋放：每次 requestAgentForwarding 洩漏一個
+    // 小 holder，換取不 use-after-free。session close 後 Rust 清槽，
+    // 不會再呼叫，但 holder 本體留著。
+    override fun requestAgentForwarding(handle: Long, provider: RusshAgentCallbacks) {
+        memScoped {
+            val holder = AgentCallbackHolder(provider)
+            val stableRef = StableRef.create(holder)
+            holder.stableRef = stableRef
+            val table = alloc<CbRusshAgentCallbacks>()
+            table.agent_identities = staticCFunction { user, outBuf, outCap ->
+                val identities = agentHolderOf(user).callbacks.agentIdentities()
+                if (identities.isEmpty()) return@staticCFunction -1
+                writeToBuffer(identities.joinToString("\n").encodeToByteArray(), outBuf, outCap)
+            }
+            table.agent_sign = staticCFunction { user, keyId, data, dataLen, outBuf, outCap ->
+                val toSign = if (data != null && dataLen > 0) {
+                    data.reinterpret<ByteVar>().readBytes(dataLen)
+                } else {
+                    ByteArray(0)
+                }
+                val signature = agentHolderOf(user).callbacks.agentSign(
+                    keyId?.toKString() ?: "",
+                    toSign,
+                ) ?: return@staticCFunction -1
+                writeToBuffer(signature, outBuf?.reinterpret(), outCap)
+            }
+            val errBuf = allocArray<ByteVar>(ERR_BUF_SIZE)
+            errBuf[0] = 0.toByte()
+            val rc = cb_russh_request_agent_forwarding(
+                handle, table.ptr, stableRef.asCPointer(), errBuf, ERR_BUF_SIZE,
+            )
+            if (rc != 0) {
+                val message = errBuf.toKString().ifEmpty { "russh agent forwarding failed" }
+                throw IllegalStateException(message)
+            }
+        }
+    }
+
     private companion object {
         const val ERR_BUF_SIZE = 1024
     }
@@ -428,6 +484,14 @@ private class ChannelCallbackHolder(val callbacks: RusshChannelCallbacks) {
 
 private fun channelHolderOf(user: COpaquePointer?): ChannelCallbackHolder =
     user!!.asStableRef<ChannelCallbackHolder>().get()
+
+/** Agent provider StableRef 持有者（不釋放，理由見 requestAgentForwarding）。 */
+private class AgentCallbackHolder(val callbacks: RusshAgentCallbacks) {
+    var stableRef: StableRef<AgentCallbackHolder>? = null
+}
+
+private fun agentHolderOf(user: COpaquePointer?): AgentCallbackHolder =
+    user!!.asStableRef<AgentCallbackHolder>().get()
 
 /** StableRef 持有者：on_closed 後釋放；connect 失敗時由 connect 釋放。 */
 private class CallbackHolder(val callbacks: RusshNativeCallbacks) {

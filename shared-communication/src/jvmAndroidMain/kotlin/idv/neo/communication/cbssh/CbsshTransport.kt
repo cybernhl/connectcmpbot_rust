@@ -92,7 +92,8 @@ class CbsshException(message: String, cause: Throwable? = null) : Exception(mess
  * 細節與限制：
  * - cert host key 預設不廣告（比照 ConnectBot app，避免只 pin
  *   plain key 的 app 被 cert 協商卡住）；以
- *   `base.options["cbssh.hostKeyCertificates"]="true"` 開啟，
+ *   [SshConnectionConfig.hostKeyCertificates]（或舊
+ *   `base.options["cbssh.hostKeyCertificates"]="true"`）開啟，
  *   開啟後 verifyHostKey 收到 isCertificate=true 的 key，
  *   CA 信任判斷由 app 在回呼內做。
  * - agent forwarding 在 [requestAgentForwarding] 後對「之後開啟」
@@ -280,6 +281,11 @@ class CbsshTransport(
         require(
             compressionOrder.all { it in setOf("zlib@openssh.com", "zlib", "none") }
         ) { "unsupported compression algorithms: $compressionOrder" }
+        // 外部 ssh-agent 認證 cbssh 未接（批四 russh Desktop 限定），
+        // 開啟明確拋不支援，不默默忽略。
+        if (config.externalAgent) {
+            requireCapability(SshCapability.AUTH_EXTERNAL_AGENT)
+        }
         val unknownOptions = config.base.options.keys.filter {
             it.startsWith("cbssh.") && it != OPTION_HOST_KEY_CERTIFICATES
         }
@@ -331,7 +337,9 @@ class CbsshTransport(
         if (order.hostKey.isNotEmpty()) hostKeyAlgorithms = order.hostKey.joinToString(",")
         if (order.cipher.isNotEmpty()) encryptionAlgorithms = order.cipher.joinToString(",")
         if (order.mac.isNotEmpty()) macAlgorithms = order.mac.joinToString(",")
-        if (config.base.options[OPTION_HOST_KEY_CERTIFICATES] == "true") {
+        if (config.hostKeyCertificates ||
+            config.base.options[OPTION_HOST_KEY_CERTIFICATES] == "true"
+        ) {
             enableCertificateHostKeys(true)
         }
     }

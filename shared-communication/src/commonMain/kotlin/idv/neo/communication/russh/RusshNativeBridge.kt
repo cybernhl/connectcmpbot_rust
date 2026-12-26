@@ -45,6 +45,9 @@ internal interface RusshNativeBridge {
         rekeyAfterBytes: Long,
         ipVersion: Int,
         jumpHosts: String,
+        hostKeyCertificates: Boolean,
+        externalAgent: Boolean,
+        externalAgentSocket: String,
         callbacks: RusshNativeCallbacks,
     ): Long
 

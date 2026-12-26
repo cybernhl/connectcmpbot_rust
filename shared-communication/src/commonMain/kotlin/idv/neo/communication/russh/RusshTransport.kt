@@ -50,10 +50,16 @@ import kotlinx.coroutines.withContext
  * reply、被拒拋例外，及批三 forwarding + jump：local/remote port
  * forwarding、SOCKS5 dynamic（TCP CONNECT only，UDP ASSOCIATE/BIND
  * 明確拒絕）、jump host 多跳（每跳獨立認證/host key 驗證，錯誤
- * 歸因第幾跳）。X11/agent/SFTP 尚未暴露，呼叫時拋
- * [UnsupportedSshFeature]（engine=RUSSH），不假裝成功。
+ * 歸因第幾跳），及批四認證補完：OpenSSH certificate 認證、host key
+ * certificate（opt-in 廣告，CA 信任由 app 判斷）、hostkeys
+ * extension 學習回報（prove 通過才報）、agent forwarding relay
+ * （identities/sign only），外部 ssh-agent 認證 Desktop 限定
+ * （Android/iOS 開啟明確拋 [UnsupportedSshFeature]）。
+ * X11/SFTP 尚未暴露，呼叫時拋 [UnsupportedSshFeature]
+ * （engine=RUSSH），不假裝成功。
  *
- * 私鑰不進 Rust：publickey 認證經 [SshCallbacks.onSignatureRequest] 外包簽名。
+ * 私鑰不進 Rust：publickey/certificate 認證經
+ * [SshCallbacks.onSignatureRequest] 外包簽名。
  *
  * @param defaultCallbacks 以 byte-stream [connect] 連線時用的回呼；
  *   預設全拒絕 host key（安全預設），app 應傳入自己的驗證邏輯，
@@ -65,7 +71,8 @@ class RusshTransport(
 ) : SshTransport {
 
     override val engine: SshEngine = SshEngine.RUSSH
-    override val capabilities: Set<SshCapability> = SshEngineCapabilities.RUSSH
+    override val capabilities: Set<SshCapability> =
+        SshEngineCapabilities.of(SshEngine.RUSSH)
 
     private val _state = MutableStateFlow(TransportState.Disconnected)
     override val state: StateFlow<TransportState> = _state.asStateFlow()
@@ -143,6 +150,13 @@ class RusshTransport(
             is SshProxy.HttpConnect -> requireCapability(SshCapability.PROXY_HTTP)
             SshProxy.None -> Unit
         }
+        // 批四外部 agent：Desktop 才有 agent 可連，Android/iOS 明確不支援。
+        if (config.externalAgent) {
+            requireCapability(SshCapability.AUTH_EXTERNAL_AGENT)
+            require(config.externalAgentSocket?.let { '\n' !in it && '\t' !in it } ?: true) {
+                "externalAgentSocket invalid"
+            }
+        }
         // 批二設定驗證（對齊 cbssh validateConfig 形狀，明確拋錯）。
         require((config.keepaliveIntervalMs ?: 0) >= 0) { "keepaliveIntervalMs must be >= 0" }
         require((config.rekeyAfterMs ?: 0) >= 0) { "rekeyAfterMs must be >= 0" }
@@ -215,6 +229,9 @@ class RusshTransport(
                     jumpHosts = config.jumpHosts.joinToString("\n") { jump ->
                         "${jump.hostname}\t${jump.port}\t${jump.username}"
                     },
+                    hostKeyCertificates = config.hostKeyCertificates,
+                    externalAgent = config.externalAgent,
+                    externalAgentSocket = config.externalAgentSocket ?: "",
                     callbacks = nativeCallbacks,
                 )
             }
@@ -499,8 +516,47 @@ class RusshTransport(
         requireCapability(SshCapability.X11_FORWARDING)
     }
 
+    /**
+     * Agent forwarding（批四）：provider 裝上後送 auth-agent-req，
+     * server 被拒/逾時拋例外。server 之後開 agent channel 時由 ffi
+     * relay identities/sign 給 provider（add/remove/lock/extension
+     * 一律 agent failure，對齊 cbssh provider 形狀）。重複呼叫取代
+     * provider。jump hop 不會拿到 provider（只有最終目標）。
+     */
     override suspend fun requestAgentForwarding(provider: SshAgentProvider) {
         requireCapability(SshCapability.AGENT_FORWARDING)
+        val h = handle
+        check(h >= 0 && _state.value == TransportState.Connected) {
+            "russh requestAgentForwarding before connect"
+        }
+        val agentCallbacks = object : RusshAgentCallbacks {
+            @Volatile
+            private var knownKeys: List<idv.neo.communication.AuthKey> = emptyList()
+
+            override fun agentIdentities(): Array<String> = runBlockingBridge {
+                val keys = provider.identities()
+                knownKeys = keys
+                keys.map { key ->
+                    val blob = Base64.encode(key.publicKeyBlob)
+                    val comment = (key.comment ?: "").replace('\t', ' ').replace('\n', ' ')
+                    "${key.id}\t${key.algorithm}\t$blob\t${key.kind.name}\t$comment"
+                }.toTypedArray()
+            }
+
+            override fun agentSign(keyId: String, data: ByteArray): ByteArray? =
+                runBlockingBridge {
+                    // relay 以 blob 對回 id；快取沒有就重列 identities。
+                    var key = knownKeys.firstOrNull { it.id == keyId }
+                    if (key == null) {
+                        knownKeys = provider.identities()
+                        key = knownKeys.firstOrNull { it.id == keyId }
+                    }
+                    key?.let { provider.sign(it, data) }
+                }
+        }
+        withContext(russhIoDispatcher) {
+            nativeBridge.requestAgentForwarding(h, agentCallbacks)
+        }
     }
 
     /** Rust 同步回呼 → suspend [SshCallbacks] 橋接（runBlocking 在 tokio thread 上）。 */
@@ -610,6 +666,23 @@ class RusshTransport(
                 callbacks.onSignatureRequest(key, data)
             }
 
+        override fun onHostKeysUpdated(added: Array<String>, removed: Array<String>) {
+            fun parse(entries: Array<String>): List<HostKeyInfo> = entries.mapNotNull { entry ->
+                val parts = entry.split('\t')
+                if (parts.size < 4) return@mapNotNull null
+                HostKeyInfo(
+                    algorithm = parts[0],
+                    encoded = runCatching { Base64.decode(parts[1]) }.getOrNull()
+                        ?: return@mapNotNull null,
+                    fingerprintSha256 = parts[2],
+                    isCertificate = parts[3] == "1",
+                )
+            }
+            runBlockingBridge {
+                callbacks.onHostKeysUpdated(parse(added), parse(removed))
+            }
+        }
+
         override fun keyboardInteractive(
             hostname: String,
             name: String?,
@@ -629,7 +702,10 @@ class RusshTransport(
     }
 
     companion object {
-        /** 此引擎的 capability（與 [SshEngineCapabilities.RUSSH] 一致）。 */
+        /**
+         * 此引擎的 capability（三平台共通集；Desktop 另加外部
+         * agent，見 [SshEngineCapabilities.of]）。
+         */
         val CAPABILITIES: Set<SshCapability> = SshEngineCapabilities.RUSSH
 
         /** russh Limits 資料量上限（1GiB，nonce reuse 防護）。 */

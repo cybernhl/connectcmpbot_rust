@@ -203,7 +203,7 @@ class IosRusshSmokeTest {
         )) {
             assertTrue(capability in transport.capabilities, "missing capability $capability")
         }
-        assertEquals(18, transport.capabilities.size, "russh capability count")
+        assertEquals(22, transport.capabilities.size, "russh iOS capability count")
         val received = async {
             val sb = StringBuilder()
             transport.incoming.first { data ->
@@ -244,5 +244,188 @@ class IosRusshSmokeTest {
         transport.close()
         println("IOS-RUSSH-BATCH3-OK")
     }
+    /**
+     * 批四（cinterop C ABI）：capability 22 項（外部 agent 不在
+     * iOS 集內、開啟明確拋 UnsupportedSshFeature）；host key
+     * certificate 呈現（連 cert server，verifyHostKey 收到 cert
+     * algorithm/isCertificate；認證用 dummy 簽名故意失敗——iOS 無
+     * Ed25519 signer，cert 認證簽名路徑由 JVM/Android 證明，同一份
+     * Rust authenticate_certificate_with）；agent forwarding relay
+     * （dummy identity 簽名，server 回 UNVERIFIED marker 證明
+     * identities/sign 往返）。
+     */
+    @Test
+    fun russhBatch4AuthCompletion() = runBlocking {
+        val certPort = getenv("RUSSH_SMOKE_CERT_PORT")?.toKString()?.toIntOrNull()
+        if (port == null || certPort == null) {
+            println("IOS-RUSSH-BATCH4-SKIP: smoke env not set")
+            return@runBlocking
+        }
+        val probe = RusshTransport()
+        for (capability in listOf(
+            SshCapability.AUTH_CERTIFICATE,
+            SshCapability.HOSTKEY_CERTIFICATE,
+            SshCapability.HOSTKEY_UPDATE_LEARNING,
+            SshCapability.AGENT_FORWARDING,
+        )) {
+            assertTrue(capability in probe.capabilities, "missing capability $capability")
+        }
+        assertTrue(
+            SshCapability.AUTH_EXTERNAL_AGENT !in probe.capabilities,
+            "external agent must not be claimed on iOS",
+        )
+        assertEquals(22, probe.capabilities.size, "russh iOS capability count")
 
+        // External agent explicitly unsupported on iOS.
+        val extAgentError = assertFailsWith<UnsupportedSshFeature> {
+            RusshTransport().connect(
+                SshConnectionConfig(
+                    hostname = "127.0.0.1", port = port!!, username = "demo",
+                    externalAgent = true,
+                ),
+                RejectAllSshCallbacks,
+            )
+        }
+        assertEquals(SshEngine.RUSSH, extAgentError.engine)
+        assertEquals(SshPlatform.IOS, extAgentError.platform)
+        assertEquals(SshCapability.AUTH_EXTERNAL_AGENT, extAgentError.feature)
+        println("IOS-RUSSH-EXTAGENT-UNSUPPORTED-OK")
+
+        // Host key certificate presentation against the cert server.
+        // Auth intentionally fails (dummy signature): the host key
+        // callback fires during kex, before authentication.
+        val captured = mutableListOf<HostKeyInfo>()
+        val certTransport = RusshTransport()
+        assertFailsWith<Exception> {
+            withTimeout(30_000) {
+                certTransport.connect(
+                    SshConnectionConfig(
+                        hostname = "127.0.0.1", port = certPort, username = "demo",
+                        hostKeyCertificates = true,
+                    ),
+                    object : SshCallbacks {
+                        override suspend fun verifyHostKey(
+                            hostname: String,
+                            port: Int,
+                            key: HostKeyInfo,
+                        ): Boolean {
+                            captured.add(key)
+                            return true
+                        }
+
+                        override suspend fun onPublicKeysNeeded(
+                            hostname: String,
+                            username: String,
+                        ): List<AuthKey> = listOf(
+                            AuthKey(
+                                id = "ios-dummy-cert",
+                                algorithm = "ssh-ed25519-cert-v01@openssh.com",
+                                publicKeyBlob = IOS_SMOKE_USER_CERT_BLOB,
+                                kind = AuthKeyKind.CERTIFICATE,
+                            )
+                        )
+
+                        override suspend fun onSignatureRequest(
+                            key: AuthKey,
+                            dataToSign: ByteArray,
+                        ): ByteArray = sshStringIos("ssh-ed25519") + sshStringIos(ByteArray(64))
+                    },
+                )
+            }
+        }
+        assertEquals(1, captured.size)
+        assertTrue(captured.single().isCertificate, "host key must be certificate")
+        assertEquals("ssh-ed25519-cert-v01@openssh.com", captured.single().algorithm)
+        assertTrue(captured.single().fingerprintSha256.startsWith("SHA256:"))
+        println("IOS-RUSSH-HOSTKEY-CERT-OK")
+
+        // Agent forwarding relay with a dummy identity: the server
+        // lists identities and requests a signature; a non-Ed25519
+        // identity yields the UNVERIFIED marker (relay round-trip).
+        val transport = RusshTransport()
+        withTimeout(30_000) {
+            transport.connect(
+                SshConnectionConfig(hostname = "127.0.0.1", port = port!!, username = "demo"),
+                object : SshCallbacks {
+                    override suspend fun verifyHostKey(
+                        hostname: String,
+                        port: Int,
+                        key: HostKeyInfo,
+                    ): Boolean = true
+
+                    override suspend fun onPasswordNeeded(
+                        hostname: String,
+                        username: String,
+                    ): String = "smoke-pass"
+                },
+            )
+        }
+        val dummyKey = AuthKey(
+            id = "ios-dummy-agent-key",
+            algorithm = "ssh-rsa",
+            publicKeyBlob = sshStringIos("ssh-rsa") + sshStringIos(ByteArray(4)),
+            comment = "ios dummy",
+        )
+        transport.requestAgentForwarding(object : SshAgentProvider {
+            override suspend fun identities(): List<AuthKey> = listOf(dummyKey)
+
+            override suspend fun sign(key: AuthKey, dataToSign: ByteArray): ByteArray {
+                assertEquals("ios-dummy-agent-key", key.id)
+                assertEquals("smoke-agent-data", dataToSign.decodeToString())
+                return sshStringIos("ssh-rsa") + sshStringIos(ByteArray(8))
+            }
+        })
+        val channel = transport.openChannel()
+        @kotlin.concurrent.Volatile
+        var collected = ""
+        val collector = async {
+            channel.stdout.collect { data ->
+                collected += data.decodeToString()
+            }
+        }
+        kotlinx.coroutines.delay(50)
+        channel.exec("agent-sign")
+        val out = withTimeout(15_000) {
+            while (true) {
+                val text = collected
+                if (text.contains("SMOKE-AGENT-SIGN-UNVERIFIED") ||
+                    text.contains("SMOKE-AGENT-ERROR") ||
+                    text.contains("SMOKE-AGENT-UNAVAILABLE")
+                ) return@withTimeout text
+                kotlinx.coroutines.delay(20)
+            }
+            @Suppress("UNREACHABLE_CODE") ""
+        }
+        assertTrue(out.contains("SMOKE-AGENT-IDENTITIES:1"), "agent out: $out")
+        assertTrue(
+            out.contains("SMOKE-AGENT-SIGN-UNVERIFIED:ssh-rsa"),
+            "agent out: $out",
+        )
+        collector.cancel()
+        channel.close()
+        transport.close()
+        println("IOS-RUSSH-BATCH4-OK")
+    }
 }
+
+private fun sshStringIos(bytes: ByteArray): ByteArray {
+    val out = ByteArray(4 + bytes.size)
+    out[0] = (bytes.size ushr 24).toByte()
+    out[1] = (bytes.size ushr 16).toByte()
+    out[2] = (bytes.size ushr 8).toByte()
+    out[3] = bytes.size.toByte()
+    bytes.copyInto(out, 4)
+    return out
+}
+
+private fun sshStringIos(text: String): ByteArray = sshStringIos(text.encodeToByteArray())
+
+/**
+ * Smoke user certificate (test-only, deterministic CA/user seed in
+ * russh_smoke_server cert mode; nonce differs per generation but the
+ * CA/principal are what the server checks).
+ */
+@OptIn(kotlin.io.encoding.ExperimentalEncodingApi::class)
+private val IOS_SMOKE_USER_CERT_BLOB: ByteArray = kotlin.io.encoding.Base64.decode(
+    "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAEHlikjm9+23t6MMQZAyNthIAAAAgxoImN8fTEOxXYnvgC6JZ0lN0n0qvZERwz/vlOjX3MkIAAAAAAAAAAgAAAAEAAAAQcnVzc2gtc21va2UtdXNlcgAAAAgAAAAEZGVtbwAAAAAAAAAAAAAAAPSGVwAAAAAAAAAAAAAAAAAAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIKzcyElNRY9Ep6qsHWqE7GJNruiENtsq4m5numRaEGIoAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEAYWF6HYpYtWeZHqnz+uynDP2fJUsblTkceD4S6NXsvoAvfuqTfsEztfFDRAUsXjPl24mcpuO3hYH978jqd7bEE"
+)

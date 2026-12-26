@@ -77,6 +77,9 @@ internal object RusshNative {
         rekeyAfterBytes: Long,
         ipVersion: Int,
         jumpHosts: String,
+        hostKeyCertificates: Boolean,
+        externalAgent: Boolean,
+        externalAgentSocket: String,
         callbacks: RusshNativeCallbacks,
     ): Long
 
@@ -138,6 +141,9 @@ internal object RusshNative {
     external fun forwardDynamic(handle: Long, bindAddress: String, bindPort: Int): LongArray
 
     external fun forwardClose(forwardId: Long)
+
+    // Agent forwarding（批四）：阻塞等 server reply，被拒 Rust throw。
+    external fun requestAgentForwarding(handle: Long, provider: RusshAgentCallbacks)
 }
 
 /** JNI 版 [RusshNativeBridge]。 */
@@ -163,6 +169,9 @@ internal class JniRusshNativeBridge : RusshNativeBridge {
         rekeyAfterBytes: Long,
         ipVersion: Int,
         jumpHosts: String,
+        hostKeyCertificates: Boolean,
+        externalAgent: Boolean,
+        externalAgentSocket: String,
         callbacks: RusshNativeCallbacks,
     ): Long {
         RusshNative.ensureLoaded()
@@ -171,7 +180,8 @@ internal class JniRusshNativeBridge : RusshNativeBridge {
             widthPx, heightPx, keepaliveMs, compression,
             cryptoPreset, kexOrder, hostKeyOrder, cipherOrder,
             macOrder, compressionOrder, rekeyAfterMs, rekeyAfterBytes,
-            ipVersion, jumpHosts, callbacks,
+            ipVersion, jumpHosts, hostKeyCertificates, externalAgent,
+            externalAgentSocket, callbacks,
         )
     }
 
@@ -249,6 +259,11 @@ internal class JniRusshNativeBridge : RusshNativeBridge {
     }
 
     override fun forwardClose(forwardId: Long) = RusshNative.forwardClose(forwardId)
+
+    override fun requestAgentForwarding(handle: Long, provider: RusshAgentCallbacks) {
+        RusshNative.ensureLoaded()
+        RusshNative.requestAgentForwarding(handle, provider)
+    }
 }
 
 internal actual fun createRusshNativeBridge(): RusshNativeBridge = JniRusshNativeBridge()

@@ -458,7 +458,7 @@ class RusshSmokeTest {
         )) {
             assertTrue(capability in probe.capabilities, "missing capability $capability")
         }
-        assertEquals(18, probe.capabilities.size, "russh capability count")
+        assertEquals(23, probe.capabilities.size, "russh Desktop capability count")
 
         fun passwordCallbacks() = object : SshCallbacks {
             override suspend fun verifyHostKey(
@@ -700,6 +700,361 @@ class RusshSmokeTest {
         echoServer.close()
         echoThread.join(2_000)
         println("RUSSH-SMOKE-BATCH3-OK")
+    }
+
+    /**
+     * 批四認證補完真連線驗證（cert server 由 CI 以 cert-dir 模式啟動，
+     * RUSSH_SMOKE_CERT_PORT / RUSSH_SMOKE_CERT_DIR）：
+     * - capability Desktop 23 項，含批四五項。
+     * - certificate 認證：cert server 只收 cert（password/plain key
+     *   全拒），連上即證明 cert 路徑；簽名外包 callback（seed 組
+     *   PKCS8 私鑰）。
+     * - host key certificate：opt-in 廣告後 verifyHostKey 收到 cert
+     *   algorithm/完整 blob/fingerprint（blob SHA256）/isCertificate，
+     *   connectionInfo 亦報 cert 名稱；未 opt-in 只協商 plain key；
+     *   algorithmOrder 給 cert 名稱同樣廣告。
+     * - agent forwarding：provider 裝上後 exec agent-sign，server 開
+     *   agent channel 列 identities 並請求簽名、驗證 Ed25519 簽名。
+     */
+    @Test
+    fun batch4CertificateHostKeyCertAgentForwarding() = runBlocking {
+        val certPort = System.getenv("RUSSH_SMOKE_CERT_PORT")?.toIntOrNull()
+        val certDir = System.getenv("RUSSH_SMOKE_CERT_DIR")
+        if (certPort == null || certDir == null) {
+            println("RUSSH-SMOKE-BATCH4-SKIP: cert server env not set")
+            return@runBlocking
+        }
+        val scope = this
+
+        val probe = RusshTransport()
+        for (capability in listOf(
+            SshCapability.AUTH_CERTIFICATE,
+            SshCapability.HOSTKEY_CERTIFICATE,
+            SshCapability.HOSTKEY_UPDATE_LEARNING,
+            SshCapability.AUTH_EXTERNAL_AGENT,
+            SshCapability.AGENT_FORWARDING,
+        )) {
+            assertTrue(capability in probe.capabilities, "missing capability $capability")
+        }
+        assertEquals(23, probe.capabilities.size, "russh Desktop capability count")
+
+        fun readCertBlob(name: String): ByteArray {
+            val line = java.io.File(certDir, name).readText().trim()
+            return java.util.Base64.getDecoder().decode(line.split(' ')[1])
+        }
+        val userCertBlob = readCertBlob("user_key-cert.pub")
+        val hostCertBlob = readCertBlob("host_key-cert.pub")
+        val seedHex = java.io.File(certDir, "user_seed.hex").readText().trim()
+        val seed = seedHex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        // Ed25519 PKCS8 prefix + 32-byte seed.
+        val pkcs8 = byteArrayOf(
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b,
+            0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+        ) + seed
+        val userPrivate = java.security.KeyFactory.getInstance("Ed25519")
+            .generatePrivate(java.security.spec.PKCS8EncodedKeySpec(pkcs8))
+        val certAuthKey = AuthKey(
+            id = "smoke-user-cert",
+            algorithm = "ssh-ed25519-cert-v01@openssh.com",
+            publicKeyBlob = userCertBlob,
+            kind = idv.neo.communication.AuthKeyKind.CERTIFICATE,
+        )
+
+        fun certCallbacks(captured: MutableList<HostKeyInfo>) = object : SshCallbacks {
+            override suspend fun verifyHostKey(
+                hostname: String,
+                port: Int,
+                key: HostKeyInfo,
+            ): Boolean {
+                captured.add(key)
+                return true
+            }
+
+            override suspend fun onPublicKeysNeeded(
+                hostname: String,
+                username: String,
+            ): List<AuthKey> = listOf(certAuthKey)
+
+            override suspend fun onSignatureRequest(
+                key: AuthKey,
+                dataToSign: ByteArray,
+            ): ByteArray {
+                val signer = Signature.getInstance("Ed25519")
+                signer.initSign(userPrivate)
+                signer.update(dataToSign)
+                return sshString("ssh-ed25519") + sshString(signer.sign())
+            }
+            // No password callback: cert server rejects it anyway,
+            // and a password fallback must not mask the cert path.
+        }
+
+        // 1) Certificate auth + host key certificate (opt-in flag).
+        val captured = mutableListOf<HostKeyInfo>()
+        val transport = RusshTransport()
+        withTimeout(30_000) {
+            transport.connect(
+                SshConnectionConfig(
+                    hostname = "127.0.0.1",
+                    port = certPort,
+                    username = "demo",
+                    hostKeyCertificates = true,
+                ),
+                certCallbacks(captured),
+            )
+        }
+        assertEquals(TransportState.Connected, transport.state.value)
+        assertEquals(1, captured.size)
+        val hostKey = captured.single()
+        assertTrue(hostKey.isCertificate, "host key must be certificate: $hostKey")
+        assertEquals("ssh-ed25519-cert-v01@openssh.com", hostKey.algorithm)
+        assertTrue(
+            hostKey.encoded.contentEquals(hostCertBlob),
+            "host cert blob must match server material",
+        )
+        val expectedFingerprint = "SHA256:" + java.util.Base64.getEncoder()
+            .withoutPadding()
+            .encodeToString(
+                java.security.MessageDigest.getInstance("SHA-256").digest(hostCertBlob)
+            )
+        assertEquals(expectedFingerprint, hostKey.fingerprintSha256)
+        assertEquals(
+            "ssh-ed25519-cert-v01@openssh.com",
+            transport.connectionInfo.value?.hostKeyAlgorithm,
+        )
+        println("RUSSH-SMOKE-CERT-AUTH-OK hostkey=${hostKey.algorithm}")
+
+        // 2) Agent forwarding: server requests a signature through
+        // the forwarded agent channel and verifies it.
+        val agentKeyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        val agentRawPublic = agentKeyPair.public.encoded.takeLast(32).toByteArray()
+        val agentAuthKey = AuthKey(
+            id = "smoke-agent-key",
+            algorithm = "ssh-ed25519",
+            publicKeyBlob = sshString("ssh-ed25519") + sshString(agentRawPublic),
+            comment = "smoke agent",
+        )
+        transport.requestAgentForwarding(object : idv.neo.communication.SshAgentProvider {
+            override suspend fun identities(): List<AuthKey> = listOf(agentAuthKey)
+
+            override suspend fun sign(key: AuthKey, dataToSign: ByteArray): ByteArray {
+                assertEquals("smoke-agent-key", key.id)
+                assertEquals("smoke-agent-data", dataToSign.decodeToString())
+                val signer = Signature.getInstance("Ed25519")
+                signer.initSign(agentKeyPair.private)
+                signer.update(dataToSign)
+                return sshString("ssh-ed25519") + sshString(signer.sign())
+            }
+        })
+        val agentChannel = transport.openChannel()
+        val agentSb = StringBuilder()
+        val collector = scope.async {
+            agentChannel.stdout.collect { data ->
+                synchronized(agentSb) { agentSb.append(data.decodeToString()) }
+            }
+        }
+        kotlinx.coroutines.delay(50)
+        agentChannel.exec("agent-sign")
+        val agentOut = withTimeout(15_000) {
+            while (true) {
+                val text = synchronized(agentSb) { agentSb.toString() }
+                if (text.contains("SMOKE-AGENT-SIGN-OK") ||
+                    text.contains("SMOKE-AGENT-ERROR") ||
+                    text.contains("SMOKE-AGENT-UNAVAILABLE")
+                ) return@withTimeout text
+                kotlinx.coroutines.delay(20)
+            }
+            @Suppress("UNREACHABLE_CODE") ""
+        }
+        assertTrue(agentOut.contains("SMOKE-AGENT-IDENTITIES:1"), "agent out: $agentOut")
+        assertTrue(agentOut.contains("SMOKE-AGENT-SIGN-OK"), "agent out: $agentOut")
+        collector.cancel()
+        agentChannel.close()
+        transport.close()
+        println("RUSSH-SMOKE-AGENT-FORWARDING-OK")
+
+        // 3) Without opt-in the plain host key is negotiated (cert
+        // auth still works; only host key presentation differs).
+        val plainCaptured = mutableListOf<HostKeyInfo>()
+        val plainTransport = RusshTransport()
+        withTimeout(30_000) {
+            plainTransport.connect(
+                SshConnectionConfig(
+                    hostname = "127.0.0.1",
+                    port = certPort,
+                    username = "demo",
+                ),
+                certCallbacks(plainCaptured),
+            )
+        }
+        assertEquals(1, plainCaptured.size)
+        assertTrue(!plainCaptured.single().isCertificate, "plain host key expected")
+        assertEquals("ssh-ed25519", plainCaptured.single().algorithm)
+        plainTransport.close()
+
+        // 4) Certificate name in algorithm order also advertises.
+        val orderCaptured = mutableListOf<HostKeyInfo>()
+        val orderTransport = RusshTransport()
+        withTimeout(30_000) {
+            orderTransport.connect(
+                SshConnectionConfig(
+                    hostname = "127.0.0.1",
+                    port = certPort,
+                    username = "demo",
+                    algorithmOrder = AlgorithmOrder(
+                        hostKey = listOf("ssh-ed25519-cert-v01@openssh.com"),
+                    ),
+                ),
+                certCallbacks(orderCaptured),
+            )
+        }
+        assertTrue(orderCaptured.single().isCertificate, "order cert host key expected")
+        orderTransport.close()
+        println("RUSSH-SMOKE-BATCH4-OK")
+    }
+
+    /**
+     * 批四外部 ssh-agent 認證：CI 起 ssh-agent 並 ssh-add 金鑰
+     * （RUSSH_SMOKE_EXTAGENT=1，SSH_AUTH_SOCK 由 CI 傳入）。
+     * 無 password/app key，連上即證明 agent 路徑；再以明確 socket
+     * 路徑連一次；RUSSH_SMOKE_EXTAGENT_CERT=1 時 agent 內含 user
+     * key+cert，連 cert server 證明 agent cert identity。
+     */
+    @Test
+    fun batch4ExternalAgentAuth() = runBlocking {
+        if (System.getenv("RUSSH_SMOKE_EXTAGENT") != "1" || port == null) {
+            println("RUSSH-SMOKE-EXTAGENT-SKIP: agent env not set")
+            return@runBlocking
+        }
+        val callbacks = object : SshCallbacks {
+            override suspend fun verifyHostKey(
+                hostname: String,
+                port: Int,
+                key: HostKeyInfo,
+            ): Boolean = true
+            // No password/public keys: only the external agent can auth.
+        }
+        // Default socket (SSH_AUTH_SOCK).
+        val transport = RusshTransport()
+        withTimeout(30_000) {
+            transport.connect(
+                SshConnectionConfig(
+                    hostname = "127.0.0.1",
+                    port = port!!,
+                    username = "demo",
+                    externalAgent = true,
+                ),
+                callbacks,
+            )
+        }
+        assertEquals(TransportState.Connected, transport.state.value)
+        transport.close()
+
+        // Explicit socket path.
+        val socket = System.getenv("SSH_AUTH_SOCK")
+        assertTrue(!socket.isNullOrEmpty(), "SSH_AUTH_SOCK must be set by CI")
+        val explicit = RusshTransport()
+        withTimeout(30_000) {
+            explicit.connect(
+                SshConnectionConfig(
+                    hostname = "127.0.0.1",
+                    port = port!!,
+                    username = "demo",
+                    externalAgent = true,
+                    externalAgentSocket = socket,
+                ),
+                callbacks,
+            )
+        }
+        assertEquals(TransportState.Connected, explicit.state.value)
+        explicit.close()
+        println("RUSSH-SMOKE-EXTAGENT-OK")
+
+        // Agent certificate identity against the cert-only server.
+        val certPort = System.getenv("RUSSH_SMOKE_CERT_PORT")?.toIntOrNull()
+        if (System.getenv("RUSSH_SMOKE_EXTAGENT_CERT") == "1" && certPort != null) {
+            val certTransport = RusshTransport()
+            withTimeout(30_000) {
+                certTransport.connect(
+                    SshConnectionConfig(
+                        hostname = "127.0.0.1",
+                        port = certPort,
+                        username = "demo",
+                        externalAgent = true,
+                    ),
+                    callbacks,
+                )
+            }
+            assertEquals(TransportState.Connected, certTransport.state.value)
+            certTransport.close()
+            println("RUSSH-SMOKE-EXTAGENT-CERT-OK")
+        }
+    }
+
+    /**
+     * 批四 hostkeys extension 學習：CI 起 OpenSSH sshd
+     * （RUSSH_SMOKE_HOSTKEYS_PORT/USER/PASSWORD），sshd 認證後以
+     * hostkeys-00@openssh.com 宣告 host keys，ffi prove 通過後
+     * 經 onHostKeysUpdated 回報 added。
+     */
+    @Test
+    fun batch4HostKeysLearning() = runBlocking {
+        val hostKeysPort = System.getenv("RUSSH_SMOKE_HOSTKEYS_PORT")?.toIntOrNull()
+        if (hostKeysPort == null) {
+            println("RUSSH-SMOKE-HOSTKEYS-SKIP: sshd env not set")
+            return@runBlocking
+        }
+        val user = System.getenv("RUSSH_SMOKE_HOSTKEYS_USER") ?: "demo"
+        val password = System.getenv("RUSSH_SMOKE_HOSTKEYS_PASSWORD") ?: "smoke-pass"
+        val updates = mutableListOf<Pair<List<HostKeyInfo>, List<HostKeyInfo>>>()
+        val transport = RusshTransport()
+        withTimeout(30_000) {
+            transport.connect(
+                SshConnectionConfig(
+                    hostname = "127.0.0.1",
+                    port = hostKeysPort,
+                    username = user,
+                ),
+                object : SshCallbacks {
+                    override suspend fun verifyHostKey(
+                        hostname: String,
+                        port: Int,
+                        key: HostKeyInfo,
+                    ): Boolean = true
+
+                    override suspend fun onPasswordNeeded(
+                        hostname: String,
+                        username: String,
+                    ): String = password
+
+                    override suspend fun onHostKeysUpdated(
+                        added: List<HostKeyInfo>,
+                        removed: List<HostKeyInfo>,
+                    ) {
+                        synchronized(updates) { updates.add(added to removed) }
+                    }
+                },
+            )
+        }
+        assertEquals(TransportState.Connected, transport.state.value)
+        val learned = withTimeout(15_000) {
+            while (true) {
+                val snapshot = synchronized(updates) { updates.toList() }
+                if (snapshot.any { it.first.isNotEmpty() }) return@withTimeout snapshot
+                kotlinx.coroutines.delay(50)
+            }
+            @Suppress("UNREACHABLE_CODE") emptyList()
+        }
+        val added = learned.flatMap { it.first }
+        assertTrue(added.isNotEmpty(), "hostkeys added must be reported: $learned")
+        assertTrue(
+            added.all { it.fingerprintSha256.startsWith("SHA256:") && it.encoded.isNotEmpty() },
+            "learned keys carry blob+fingerprint: $added",
+        )
+        println(
+            "RUSSH-SMOKE-HOSTKEYS-OK added=${added.map { it.algorithm }} " +
+                "removed=${learned.flatMap { it.second }.size}"
+        )
+        transport.close()
     }
 
     private fun sshString(bytes: ByteArray): ByteArray {

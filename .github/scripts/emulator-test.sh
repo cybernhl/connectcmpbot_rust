@@ -6,6 +6,15 @@ set -uo pipefail
   --console=plain --stacktrace 2>&1 | tee emulator.log
 rc=${PIPESTATUS[0]}
 echo "::notice::emulator gradle rc=$rc"
-grep -E "ANDROID-(CBSSH|RUSSH|TERMLIB|RUSSH-CHANNEL)-OK|tests completed|FAILED" emulator.log | head -20 |
+grep -E "ANDROID-(CBSSH|RUSSH|TERMLIB|RUSSH-CHANNEL|RUSSH-BATCH4)-OK|tests completed|FAILED" emulator.log | head -20 |
   while IFS= read -r line; do echo "::notice::$line"; done
+if [ $rc -eq 0 ]; then
+  if ! grep -rq "ANDROID-RUSSH-BATCH4-OK" emulator.log \
+      shared-communication/build/outputs/androidTest-results \
+      shared-communication/build/reports/androidTests 2>/dev/null; then
+    echo "::error::Android batch4 instrumented smoke 未執行（缺 ANDROID-RUSSH-BATCH4-OK）"
+    exit 1
+  fi
+  echo "::notice::Android batch4 marker verified"
+fi
 exit $rc

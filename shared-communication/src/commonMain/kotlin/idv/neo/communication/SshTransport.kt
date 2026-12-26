@@ -159,6 +159,31 @@ data class SshConnectionConfig(
     val algorithmOrder: AlgorithmOrder = AlgorithmOrder(),
     /** 連線/handshake timeout（毫秒）；null 表示用引擎預設。 */
     val connectTimeoutMs: Long? = null,
+    /**
+     * 廣告 host key certificate 演算法（*-cert-v01@openssh.com，
+     * 批四 HOSTKEY_CERTIFICATE）。預設 false：只 pin plain key 的
+     * app 不會被 cert 協商卡住（兩引擎皆 opt-in，cbssh 另支援舊
+     * options["cbssh.hostKeyCertificates"]="true"）。
+     * [AlgorithmOrder.hostKey] 內含 cert 名稱時該名稱自動廣告，
+     * 不受此開關影響。協商到 cert 時 [SshCallbacks.verifyHostKey]
+     * 收到 cert algorithm/完整 certificate blob/isCertificate=true，
+     * CA 信任、validity、principal 由 app 判斷（引擎不代驗）。
+     */
+    val hostKeyCertificates: Boolean = false,
+    /**
+     * 以外部 ssh-agent 認證（批四 AUTH_EXTERNAL_AGENT）：app 金鑰
+     * 之後、password 之前試 agent identities（含 cert identity）。
+     * russh Desktop 限定（unix UDS、Windows named pipe/Pageant）；
+     * Android/iOS 無外部 agent，開啟即拋 [UnsupportedSshFeature]。
+     * cbssh 未接外部 agent，開啟同樣明確拋錯。
+     */
+    val externalAgent: Boolean = false,
+    /**
+     * 外部 agent 位址：unix 為 UDS 路徑（null = SSH_AUTH_SOCK），
+     * Windows 為 named pipe 路徑（null = Pageant）。
+     * [externalAgent] 為 false 時忽略。
+     */
+    val externalAgentSocket: String? = null,
 ) {
     constructor(
         hostname: String,

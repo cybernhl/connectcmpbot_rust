@@ -94,11 +94,47 @@ jobs:
           SERVER_PID=$!
           ./russh-ffi/target/release/russh_smoke_server 2223 > /tmp/smoke-server2.log 2>&1 &
           SERVER2_PID=$!
-          trap "kill $SERVER_PID $SERVER2_PID || true" EXIT
+          # 批四 cert server（cert-only 認證 + host certificate）。
+          rm -rf /tmp/smoke-cert
+          ./russh-ffi/target/release/russh_smoke_server 2224 /tmp/smoke-cert > /tmp/smoke-cert-server.log 2>&1 &
+          CERT_SERVER_PID=$!
+          trap "kill $SERVER_PID $SERVER2_PID $CERT_SERVER_PID || true" EXIT
           for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log && break; sleep 1; done
-          cat /tmp/smoke-server.log
+          for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-cert-server.log && break; sleep 1; done
+          cat /tmp/smoke-server.log /tmp/smoke-cert-server.log
+          # 批四外部 ssh-agent：plain key + cert user key（含 cert identity）。
+          eval "$(ssh-agent -s)"
+          ssh-keygen -t ed25519 -f /tmp/extagent_key -N '' -q
+          ssh-add /tmp/extagent_key
+          chmod 600 /tmp/smoke-cert/user_key
+          ssh-add /tmp/smoke-cert/user_key
+          ssh-add -l
+          # 批四 hostkeys 學習：真 OpenSSH sshd（russh server 不發
+          # hostkeys-00 宣告）。password 認證，runner 使用者設密碼。
+          if ! command -v sshd >/dev/null && [ ! -x /usr/sbin/sshd ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq openssh-server
+          fi
+          mkdir -p /tmp/sshd-smoke
+          ssh-keygen -t ed25519 -f /tmp/sshd-smoke/host_key -N '' -q
+          echo "$USER:smoke-pass" | sudo chpasswd
+          sudo mkdir -p /run/sshd
+          cat > /tmp/sshd-smoke/sshd_config <<EOF
+          Port 2225
+          ListenAddress 127.0.0.1
+          HostKey /tmp/sshd-smoke/host_key
+          PidFile /tmp/sshd-smoke/sshd.pid
+          PasswordAuthentication yes
+          PubkeyAuthentication no
+          KbdInteractiveAuthentication no
+          UsePAM no
+          StrictModes no
+          AllowUsers $USER
+          EOF
+          sudo /usr/sbin/sshd -f /tmp/sshd-smoke/sshd_config -E /tmp/sshd-smoke/sshd.log
+          for i in $(seq 1 30); do (echo > /dev/tcp/127.0.0.1/2225) 2>/dev/null && break; sleep 1; done
+          cat /tmp/sshd-smoke/sshd.log || true
           set +e
-          RUSSH_SMOKE_PORT=2222 RUSSH_SMOKE_PORT2=2223 ./gradlew :shared-communication:cleanJvmTest :shared:cleanJvmTest :shared-communication:jvmTest :shared:jvmTest -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 -PcbTermNativeCross=zigbuild -PcbTermNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain --stacktrace 2>&1 | tee /tmp/build.log
+          RUSSH_SMOKE_PORT=2222 RUSSH_SMOKE_PORT2=2223 RUSSH_SMOKE_CERT_PORT=2224 RUSSH_SMOKE_CERT_DIR=/tmp/smoke-cert RUSSH_SMOKE_EXTAGENT=1 RUSSH_SMOKE_EXTAGENT_CERT=1 RUSSH_SMOKE_HOSTKEYS_PORT=2225 RUSSH_SMOKE_HOSTKEYS_USER=$USER RUSSH_SMOKE_HOSTKEYS_PASSWORD=smoke-pass ./gradlew :shared-communication:cleanJvmTest :shared:cleanJvmTest :shared-communication:jvmTest :shared:jvmTest -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 -PcbTermNativeCross=zigbuild -PcbTermNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain --stacktrace 2>&1 | tee /tmp/build.log
           RC=${PIPESTATUS[0]}
           set -e
           echo "::notice::gradle rc=$RC"
@@ -109,6 +145,10 @@ jobs:
           if [ $RC -eq 0 ]; then grep -q "RUSSH-SMOKE-BATCH2-OK" /tmp/build.log || { echo "::error::russh batch2 smoke 未執行（缺 RUSSH-SMOKE-BATCH2-OK）"; exit 1; }; fi
           if [ $RC -eq 0 ]; then grep -q "RUSSH-SMOKE-BATCH3-OK" /tmp/build.log || { echo "::error::russh batch3 forwarding/jump smoke 未執行（缺 RUSSH-SMOKE-BATCH3-OK）"; exit 1; }; fi
           if [ $RC -eq 0 ]; then grep -q "RUSSH-SMOKE-JUMP-OK" /tmp/build.log || { echo "::error::russh jump smoke 未執行（缺 RUSSH-SMOKE-JUMP-OK）"; exit 1; }; fi
+          if [ $RC -eq 0 ]; then grep -q "RUSSH-SMOKE-BATCH4-OK" /tmp/build.log || { echo "::error::russh batch4 cert/hostkey-cert/agent-forwarding smoke 未執行（缺 RUSSH-SMOKE-BATCH4-OK）"; exit 1; }; fi
+          if [ $RC -eq 0 ]; then grep -q "RUSSH-SMOKE-EXTAGENT-OK" /tmp/build.log || { echo "::error::russh external agent smoke 未執行（缺 RUSSH-SMOKE-EXTAGENT-OK）"; exit 1; }; fi
+          if [ $RC -eq 0 ]; then grep -q "RUSSH-SMOKE-EXTAGENT-CERT-OK" /tmp/build.log || { echo "::error::russh external agent cert identity smoke 未執行（缺 RUSSH-SMOKE-EXTAGENT-CERT-OK）"; exit 1; }; fi
+          if [ $RC -eq 0 ]; then grep -q "RUSSH-SMOKE-HOSTKEYS-OK" /tmp/build.log || { echo "::error::russh hostkeys learning smoke 未執行（缺 RUSSH-SMOKE-HOSTKEYS-OK）"; cat /tmp/sshd-smoke/sshd.log || true; exit 1; }; fi
           if [ $RC -eq 0 ]; then grep -q "DESKTOP-TERMLIB-TEST-OK" /tmp/build.log || { echo "::error::Desktop termlib JVM 測試未執行（缺 DESKTOP-TERMLIB-TEST-OK）"; exit 1; }; fi
           if [ $RC -eq 0 ]; then grep -q "DESKTOP-CONNECT-TEST-OK" /tmp/build.log || { echo "::error::Desktop UI 連線路徑測試未執行（缺 DESKTOP-CONNECT-TEST-OK）"; exit 1; }; fi
           if [ $RC -eq 0 ]; then grep -q "DESKTOP-CONNECT-ERROR-OK" /tmp/build.log || { echo "::error::Desktop 連線錯誤顯示測試未執行（缺 DESKTOP-CONNECT-ERROR-OK）"; exit 1; }; fi
@@ -132,6 +172,7 @@ jobs:
           # JNI symbol 必須真的 export（windows-gnu zigbuild 曾 dll 載入但 symbol 缺失）
           for f in shared-communication/build/generated/russhNative/jvmResources/native/*/russh_ffi.dll shared-communication/build/generated/russhNative/jvmResources/native/*/*.dylib shared-communication/build/generated/russhNative/jvmResources/native/*/*.so; do
             grep -aq "Java_idv_neo_communication_russh_RusshNative_connect" "$f" || { echo "::error::$f 缺 JNI connect symbol"; exit 1; }
+            grep -aq "Java_idv_neo_communication_russh_RusshNative_requestAgentForwarding" "$f" || { echo "::error::$f 缺 JNI requestAgentForwarding symbol"; exit 1; }
             echo "JNI symbol ok: $f"
           done
           SHARED_JAR=$(find shared/build -path "*jvm*" -name "*.jar" | head -1)
@@ -258,10 +299,24 @@ jobs:
           SERVER_PID=$!
           ./${{ matrix.server }} 2223 > /tmp/smoke-server2.log 2>&1 &
           SERVER2_PID=$!
-          trap "kill $SERVER_PID $SERVER2_PID || true" EXIT
+          # 批四 cert server + 外部 ssh-agent（plain + cert identity）。
+          rm -rf /tmp/smoke-cert
+          ./${{ matrix.server }} 2224 /tmp/smoke-cert > /tmp/smoke-cert-server.log 2>&1 &
+          CERT_SERVER_PID=$!
+          trap "kill $SERVER_PID $SERVER2_PID $CERT_SERVER_PID || true" EXIT
           for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log && break; sleep 1; done
-          RUSSH_SMOKE_PORT=2222 RUSSH_SMOKE_PORT2=2223 ./gradlew :shared-communication:jvmTest -PrusshNativePrebuiltDir=$GITHUB_WORKSPACE/prebuilt -PrusshNativeRequired=${{ matrix.required }} --console=plain --stacktrace 2>&1 | tee /tmp/test.log
-          grep -E "RUSSH-SMOKE-(PASSWORD|PUBLICKEY|CHANNEL|BATCH2|BATCH3|JUMP)-OK" /tmp/test.log && grep -E "CBSSH-SMOKE-(PASSWORD|JUMP)-OK" /tmp/test.log
+          for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-cert-server.log && break; sleep 1; done
+          eval "$(ssh-agent -s)"
+          ssh-keygen -t ed25519 -f /tmp/extagent_key -N '' -q
+          ssh-add /tmp/extagent_key
+          chmod 600 /tmp/smoke-cert/user_key
+          ssh-add /tmp/smoke-cert/user_key
+          ssh-add -l
+          RUSSH_SMOKE_PORT=2222 RUSSH_SMOKE_PORT2=2223 RUSSH_SMOKE_CERT_PORT=2224 RUSSH_SMOKE_CERT_DIR=/tmp/smoke-cert RUSSH_SMOKE_EXTAGENT=1 RUSSH_SMOKE_EXTAGENT_CERT=1 ./gradlew :shared-communication:jvmTest -PrusshNativePrebuiltDir=$GITHUB_WORKSPACE/prebuilt -PrusshNativeRequired=${{ matrix.required }} --console=plain --stacktrace 2>&1 | tee /tmp/test.log
+          grep -E "RUSSH-SMOKE-(PASSWORD|PUBLICKEY|CHANNEL|BATCH2|BATCH3|JUMP|BATCH4|EXTAGENT|EXTAGENT-CERT)-OK" /tmp/test.log && grep -E "CBSSH-SMOKE-(PASSWORD|JUMP)-OK" /tmp/test.log
+          for marker in RUSSH-SMOKE-BATCH4-OK RUSSH-SMOKE-EXTAGENT-OK RUSSH-SMOKE-EXTAGENT-CERT-OK; do
+            grep -q "$marker" /tmp/test.log || { echo "::error::macOS smoke 未見 $marker"; exit 1; }
+          done
           # Desktop libvterm JNI：cross 產出的 dylib 在真 macOS runner 載入跑終端機測試
           ./gradlew :shared:jvmTest -PcbTermNativePrebuiltDir=$GITHUB_WORKSPACE/prebuilt-cbterm -PcbTermNativeRequired=${{ matrix.required }} --console=plain --stacktrace 2>&1 | tee /tmp/test-cbterm.log
           grep -q "DESKTOP-TERMLIB-TEST-OK" /tmp/test-cbterm.log || { echo "::error::macOS cb_term dylib 載入測試未執行（缺 DESKTOP-TERMLIB-TEST-OK）"; exit 1; }
@@ -273,6 +328,11 @@ jobs:
         run: |
           $server = Start-Process -FilePath "${{ matrix.server }}" -ArgumentList "2222" -RedirectStandardOutput smoke-server.log -RedirectStandardError smoke-server.err -PassThru -NoNewWindow
           $server2 = Start-Process -FilePath "${{ matrix.server }}" -ArgumentList "2223" -RedirectStandardOutput smoke-server2.log -RedirectStandardError smoke-server2.err -PassThru -NoNewWindow
+          # 批四 cert server。外部 agent（Pageant/named pipe）CI 未建置，
+          # 明確 skip 並在回報註明未驗證，不假裝跑過。
+          if (Test-Path smoke-cert) { Remove-Item -Recurse -Force smoke-cert }
+          $certServer = Start-Process -FilePath "${{ matrix.server }}" -ArgumentList "2224","smoke-cert" -RedirectStandardOutput smoke-cert-server.log -RedirectStandardError smoke-cert-server.err -PassThru -NoNewWindow
+          Write-Host "::notice::RUSSH-SMOKE-EXTAGENT-SKIP-WINDOWS Pageant/named-pipe agent not set up in CI"
           try {
             for ($i=0; $i -lt 30; $i++) {
               if ((Test-Path smoke-server.log) -and (Select-String -Path smoke-server.log -Pattern "SMOKE-SERVER-LISTENING" -Quiet)) { break }
@@ -281,6 +341,8 @@ jobs:
             Get-Content smoke-server.log -ErrorAction SilentlyContinue
             $env:RUSSH_SMOKE_PORT = "2222"
             $env:RUSSH_SMOKE_PORT2 = "2223"
+            $env:RUSSH_SMOKE_CERT_PORT = "2224"
+            $env:RUSSH_SMOKE_CERT_DIR = "$env:GITHUB_WORKSPACE/smoke-cert"
             .\gradlew.bat :shared-communication:jvmTest "-PrusshNativePrebuiltDir=$env:GITHUB_WORKSPACE/prebuilt" "-PrusshNativeRequired=${{ matrix.required }}" --console=plain --stacktrace 2>&1 | Tee-Object -FilePath test.log
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             if (-not (Select-String -Path test.log -Pattern "RUSSH-SMOKE-PASSWORD-OK" -Quiet)) { Write-Host "::error::windows smoke 未見 RUSSH PASSWORD-OK"; exit 1 }
@@ -290,6 +352,7 @@ jobs:
             if (-not (Select-String -Path test.log -Pattern "RUSSH-SMOKE-BATCH2-OK" -Quiet)) { Write-Host "::error::windows smoke 未見 RUSSH BATCH2-OK"; exit 1 }
             if (-not (Select-String -Path test.log -Pattern "RUSSH-SMOKE-BATCH3-OK" -Quiet)) { Write-Host "::error::windows smoke 未見 RUSSH BATCH3-OK"; exit 1 }
             if (-not (Select-String -Path test.log -Pattern "RUSSH-SMOKE-JUMP-OK" -Quiet)) { Write-Host "::error::windows smoke 未見 RUSSH JUMP-OK"; exit 1 }
+            if (-not (Select-String -Path test.log -Pattern "RUSSH-SMOKE-BATCH4-OK" -Quiet)) { Write-Host "::error::windows smoke 未見 RUSSH BATCH4-OK"; exit 1 }
             Write-Host "::notice::windows cross dll smoke OK"
             # Desktop libvterm JNI：mingw cross 產出的 dll 在真 Windows runner 載入跑終端機測試
             .\gradlew.bat :shared:jvmTest "-PcbTermNativePrebuiltDir=$env:GITHUB_WORKSPACE/prebuilt-cbterm" "-PcbTermNativeRequired=${{ matrix.required }}" --console=plain --stacktrace 2>&1 | Tee-Object -FilePath test-cbterm.log
@@ -299,6 +362,7 @@ jobs:
           } finally {
             Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
             Stop-Process -Id $server2.Id -Force -ErrorAction SilentlyContinue
+            Stop-Process -Id $certServer.Id -Force -ErrorAction SilentlyContinue
           }
 
       - name: Surface failure summary
@@ -349,9 +413,14 @@ jobs:
           set -o pipefail
           cargo build --release --manifest-path russh-ffi/Cargo.toml --bin russh_smoke_server 2>&1 | tee /tmp/cargo-emu.log
           nohup ./russh-ffi/target/release/russh_smoke_server 2222 > /tmp/smoke-server.log 2>&1 &
+          # 批四 cert server（emulator 以 10.0.2.2:2224 連）。
+          rm -rf /tmp/smoke-cert
+          nohup ./russh-ffi/target/release/russh_smoke_server 2224 /tmp/smoke-cert > /tmp/smoke-cert-server.log 2>&1 &
           for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log && break; sleep 1; done
-          cat /tmp/smoke-server.log
+          for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-cert-server.log && break; sleep 1; done
+          cat /tmp/smoke-server.log /tmp/smoke-cert-server.log
           grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log
+          grep -q SMOKE-SERVER-LISTENING /tmp/smoke-cert-server.log
 
       - name: AVD cache
         uses: actions/cache@v4
@@ -463,9 +532,15 @@ jobs:
           cargo build --release --manifest-path russh-ffi/Cargo.toml --bin russh_smoke_server 2>&1 | tee /tmp/cargo-ios.log
           ./russh-ffi/target/release/russh_smoke_server 2222 > /tmp/smoke-server.log 2>&1 &
           echo $! > /tmp/smoke-server.pid
+          # 批四 cert server（host key certificate 呈現驗證）。
+          rm -rf /tmp/smoke-cert
+          ./russh-ffi/target/release/russh_smoke_server 2224 /tmp/smoke-cert > /tmp/smoke-cert-server.log 2>&1 &
+          echo $! > /tmp/smoke-cert-server.pid
           for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log && break; sleep 1; done
-          cat /tmp/smoke-server.log
+          for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-cert-server.log && break; sleep 1; done
+          cat /tmp/smoke-server.log /tmp/smoke-cert-server.log
           grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log
+          grep -q SMOKE-SERVER-LISTENING /tmp/smoke-cert-server.log
 
       # simulator test（russh 真連線 + cbssh 不支援 + libvterm emulator）
       # + iosArm64 編譯 + framework link（simulator/device 兩份）。
@@ -476,7 +551,7 @@ jobs:
         run: |
           set -o pipefail
           set +e
-          RUSSH_SMOKE_PORT=2222 SIMCTL_CHILD_RUSSH_SMOKE_PORT=2222 \
+          RUSSH_SMOKE_PORT=2222 SIMCTL_CHILD_RUSSH_SMOKE_PORT=2222 SIMCTL_CHILD_RUSSH_SMOKE_CERT_PORT=2224 \
           ./gradlew :shared-communication:iosSimulatorArm64Test :shared:iosSimulatorArm64Test \
             :shared-communication:compileKotlinIosArm64 :shared:compileKotlinIosArm64 \
             :shared:linkDebugFrameworkIosSimulatorArm64 :shared:linkDebugFrameworkIosArm64 \
@@ -491,7 +566,7 @@ jobs:
             | head -30 | while IFS= read -r line; do echo "::notice::$line"; done
           find shared/build/test-results shared-communication/build/test-results -type f 2>/dev/null | head -20
           if [ $RC -eq 0 ]; then
-            for marker in IOS-CAPABILITIES-OK IOS-CBSSH-UNSUPPORTED-OK IOS-RUSSH-SMOKE-OK IOS-RUSSH-BATCH2-OK IOS-RUSSH-CHANNEL-OK IOS-RUSSH-BATCH3-OK IOS-RUSSH-JUMP-OK IOS-LIBVTERM-TEST-OK; do
+            for marker in IOS-CAPABILITIES-OK IOS-CBSSH-UNSUPPORTED-OK IOS-RUSSH-SMOKE-OK IOS-RUSSH-BATCH2-OK IOS-RUSSH-CHANNEL-OK IOS-RUSSH-BATCH3-OK IOS-RUSSH-JUMP-OK IOS-RUSSH-BATCH4-OK IOS-LIBVTERM-TEST-OK; do
               grep -rq "$marker" /tmp/ios-build.log shared/build/test-results \
                 shared-communication/build/test-results 2>/dev/null \
                 || { echo "::error::iOS marker 缺失: $marker（測試未執行或被跳過）"; exit 1; }
