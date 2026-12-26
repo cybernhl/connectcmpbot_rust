@@ -25,6 +25,7 @@ import idv.neo.communication.russh.cinterop.cb_russh_resize
 import idv.neo.communication.russh.cinterop.cb_russh_write
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.IntVar
+import kotlinx.cinterop.value
 import kotlinx.cinterop.COpaquePointer
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.StableRef
