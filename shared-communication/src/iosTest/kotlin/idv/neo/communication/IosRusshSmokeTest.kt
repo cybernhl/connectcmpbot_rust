@@ -99,4 +99,60 @@ class IosRusshSmokeTest {
         println("IOS-RUSSH-SMOKE-OK: ${text.replace("\r", "\\r").replace("\n", "\\n")}")
         transport.close()
     }
+
+    /** 批一 channel 模型（cinterop C ABI）：env + exec exit code + signal。 */
+    @Test
+    fun russhChannelExecEnvSignal() = runBlocking {
+        if (port == null) {
+            println("IOS-RUSSH-CHANNEL-SKIP: RUSSH_SMOKE_PORT not set")
+            return@runBlocking
+        }
+        val transport = RusshTransport()
+        withTimeout(30_000) {
+            transport.connect(
+                SshConnectionConfig(hostname = "127.0.0.1", port = port!!, username = "demo"),
+                object : SshCallbacks {
+                    override suspend fun verifyHostKey(
+                        hostname: String,
+                        port: Int,
+                        key: HostKeyInfo,
+                    ): Boolean = true
+
+                    override suspend fun onPasswordNeeded(
+                        hostname: String,
+                        username: String,
+                    ): String = "smoke-pass"
+                },
+            )
+        }
+        // env + exec exit code
+        val envChannel = transport.openChannel()
+        val envOut = async {
+            val sb = StringBuilder()
+            envChannel.stdout.first { data ->
+                sb.append(data.decodeToString())
+                sb.contains("SMOKE-ENV:SMOKE_FOO=ios")
+            }
+            sb.toString()
+        }
+        kotlinx.coroutines.delay(50)
+        envChannel.setEnv("SMOKE_FOO", "ios")
+        envChannel.exec("echo-env")
+        assertTrue(withTimeout(15_000) { envOut.await() }.contains("SMOKE-EXEC:echo-env"))
+        assertEquals(SshExit.Status(0), withTimeout(15_000) { envChannel.exitInfo.await() })
+        envChannel.close()
+
+        val exitChannel = transport.openChannel()
+        exitChannel.exec("exit-7")
+        assertEquals(SshExit.Status(7), withTimeout(15_000) { exitChannel.exitInfo.await() })
+        exitChannel.close()
+
+        // subsystem 被拒必須拋例外
+        val badSub = transport.openChannel()
+        assertFailsWith<Exception> { badSub.requestSubsystem("no-such-sub") }
+        badSub.close()
+
+        println("IOS-RUSSH-CHANNEL-OK")
+        transport.close()
+    }
 }

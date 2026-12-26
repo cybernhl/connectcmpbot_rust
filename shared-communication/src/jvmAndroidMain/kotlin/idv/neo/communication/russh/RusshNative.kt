@@ -75,6 +75,37 @@ internal object RusshNative {
     external fun resize(handle: Long, columns: Int, rows: Int, widthPx: Int, heightPx: Int)
 
     external fun close(handle: Long)
+
+    // Channel 模型（批一）：request 類阻塞等 server reply，被拒拋
+    // RuntimeException（Rust throw），見 russh-ffi channel_request。
+    external fun openChannel(handle: Long, callbacks: RusshChannelCallbacks): Long
+
+    external fun channelRequestPty(
+        channelId: Long,
+        term: String,
+        columns: Int,
+        rows: Int,
+        widthPx: Int,
+        heightPx: Int,
+    )
+
+    external fun channelRequestShell(channelId: Long)
+
+    external fun channelExec(channelId: Long, command: String)
+
+    external fun channelRequestSubsystem(channelId: Long, name: String)
+
+    external fun channelSetEnv(channelId: Long, name: String, value: String)
+
+    external fun channelSignal(channelId: Long, signalName: String)
+
+    external fun channelWrite(channelId: Long, data: ByteArray)
+
+    external fun channelResize(channelId: Long, columns: Int, rows: Int, widthPx: Int, heightPx: Int)
+
+    external fun channelEof(channelId: Long)
+
+    external fun channelClose(channelId: Long)
 }
 
 /** JNI 版 [RusshNativeBridge]。 */
@@ -105,6 +136,45 @@ internal class JniRusshNativeBridge : RusshNativeBridge {
         RusshNative.resize(handle, columns, rows, widthPx, heightPx)
 
     override fun close(handle: Long) = RusshNative.close(handle)
+
+    override fun openChannel(handle: Long, callbacks: RusshChannelCallbacks): Long {
+        RusshNative.ensureLoaded()
+        return RusshNative.openChannel(handle, callbacks)
+    }
+
+    override fun channelRequestPty(
+        channelId: Long,
+        term: String,
+        columns: Int,
+        rows: Int,
+        widthPx: Int,
+        heightPx: Int,
+    ) = RusshNative.channelRequestPty(channelId, term, columns, rows, widthPx, heightPx)
+
+    override fun channelRequestShell(channelId: Long) =
+        RusshNative.channelRequestShell(channelId)
+
+    override fun channelExec(channelId: Long, command: String) =
+        RusshNative.channelExec(channelId, command)
+
+    override fun channelRequestSubsystem(channelId: Long, name: String) =
+        RusshNative.channelRequestSubsystem(channelId, name)
+
+    override fun channelSetEnv(channelId: Long, name: String, value: String) =
+        RusshNative.channelSetEnv(channelId, name, value)
+
+    override fun channelSignal(channelId: Long, signalName: String) =
+        RusshNative.channelSignal(channelId, signalName)
+
+    override fun channelWrite(channelId: Long, data: ByteArray) =
+        RusshNative.channelWrite(channelId, data)
+
+    override fun channelResize(channelId: Long, columns: Int, rows: Int, widthPx: Int, heightPx: Int) =
+        RusshNative.channelResize(channelId, columns, rows, widthPx, heightPx)
+
+    override fun channelEof(channelId: Long) = RusshNative.channelEof(channelId)
+
+    override fun channelClose(channelId: Long) = RusshNative.channelClose(channelId)
 }
 
 internal actual fun createRusshNativeBridge(): RusshNativeBridge = JniRusshNativeBridge()

@@ -6,6 +6,6 @@ set -uo pipefail
   --console=plain --stacktrace 2>&1 | tee emulator.log
 rc=${PIPESTATUS[0]}
 echo "::notice::emulator gradle rc=$rc"
-grep -E "ANDROID-(CBSSH|RUSSH|TERMLIB)-OK|tests completed|FAILED" emulator.log | head -20 |
+grep -E "ANDROID-(CBSSH|RUSSH|TERMLIB|RUSSH-CHANNEL)-OK|tests completed|FAILED" emulator.log | head -20 |
   while IFS= read -r line; do echo "::notice::$line"; done
 exit $rc

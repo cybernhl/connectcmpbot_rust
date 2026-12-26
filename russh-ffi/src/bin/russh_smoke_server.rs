@@ -3,10 +3,14 @@
 //! Accepts user "demo" / password "smoke-pass" (password and
 //! keyboard-interactive), any publickey, PTY + shell, echoes input
 //! prefixed with "SMOKE-ECHO:" and greets with "SMOKE-OK".
-//! Also: exec (SMOKE-EXEC:<cmd> + exit 0), env, subsystem
-//! "smoke-sub", agent forwarding request, direct-tcpip (jump /
-//! local / dynamic forwarding) and tcpip_forward (remote
-//! forwarding), so cbssh capability smoke tests can run against it.
+//! Also: exec (SMOKE-EXEC:<cmd> + exit 0; "exit-7" exits 7,
+//! "signal-wait" stays open until a signal request arrives, then
+//! SMOKE-SIGNAL:<name> + exit 0), env (recorded per channel and
+//! echoed by exec as SMOKE-ENV:<name>=<value>; name "SMOKE_REJECT"
+//! is refused), subsystem "smoke-sub", agent forwarding request,
+//! direct-tcpip (jump / local / dynamic forwarding) and
+//! tcpip_forward (remote forwarding), so cbssh/russh capability
+//! smoke tests can run against it.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -26,6 +30,7 @@ struct SmokeHandler {
     // handler.data()；echo 只能對 session channel 做，否則會污染
     // direct-tcpip（jump/forwarding）的串流。
     session_channels: HashSet<ChannelId>,
+    envs: HashMap<ChannelId, Vec<(String, String)>>,
 }
 
 impl russh::server::Server for SmokeServer {
@@ -34,6 +39,7 @@ impl russh::server::Server for SmokeServer {
         SmokeHandler {
             forwards: self.forwards.clone(),
             session_channels: HashSet::new(),
+            envs: HashMap::new(),
         }
     }
     fn handle_session_error(&mut self, error: <Self::Handler as russh::server::Handler>::Error) {
@@ -157,11 +163,21 @@ impl russh::server::Handler for SmokeHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let _ = session.channel_success(channel);
-        let mut out = b"SMOKE-EXEC:".to_vec();
-        out.extend_from_slice(data);
-        out.extend_from_slice(b"\r\n");
+        let command = String::from_utf8_lossy(data).into_owned();
+        if command == "signal-wait" {
+            // Stay open; the signal handler finishes this channel.
+            session.data(channel, "SMOKE-WAITING\r\n".as_bytes().to_vec())?;
+            return Ok(());
+        }
+        let mut out = format!("SMOKE-EXEC:{command}\r\n").into_bytes();
+        if let Some(envs) = self.envs.get(&channel) {
+            for (name, value) in envs {
+                out.extend_from_slice(format!("SMOKE-ENV:{name}={value}\r\n").as_bytes());
+            }
+        }
         session.data(channel, out)?;
-        session.exit_status_request(channel, 0)?;
+        let exit_status = if command == "exit-7" { 7 } else { 0 };
+        session.exit_status_request(channel, exit_status)?;
         session.eof(channel)?;
         session.close(channel)?;
         Ok(())
@@ -170,11 +186,39 @@ impl russh::server::Handler for SmokeHandler {
     async fn env_request(
         &mut self,
         channel: ChannelId,
-        _variable_name: &str,
-        _variable_value: &str,
+        variable_name: &str,
+        variable_value: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if variable_name == "SMOKE_REJECT" {
+            let _ = session.channel_failure(channel);
+            return Ok(());
+        }
+        self.envs
+            .entry(channel)
+            .or_default()
+            .push((variable_name.to_string(), variable_value.to_string()));
         let _ = session.channel_success(channel);
+        Ok(())
+    }
+
+    async fn signal(
+        &mut self,
+        channel: ChannelId,
+        signal_name: russh::Sig,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let name = match &signal_name {
+            russh::Sig::Custom(custom) => custom.clone(),
+            other => format!("{other:?}"),
+        };
+        session.data(
+            channel,
+            format!("SMOKE-SIGNAL:{name}\r\n").into_bytes(),
+        )?;
+        session.exit_status_request(channel, 0)?;
+        session.eof(channel)?;
+        session.close(channel)?;
         Ok(())
     }
 

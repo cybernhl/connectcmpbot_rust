@@ -74,6 +74,50 @@ void cb_russh_resize(int64_t handle, int32_t columns, int32_t rows,
                      int32_t width_px, int32_t height_px);
 void cb_russh_close(int64_t handle);
 
+/*
+ * Channel 模型（批一地基）：在已連線 session 上開額外 session channel，
+ * PTY/shell/exec/subsystem/env/signal 請求。request 類函數阻塞到
+ * server 回 success/failure：成功回 0，被拒/逾時/ channel 不存在回 -1
+ * 並把原因寫入 err_buf（不假裝成功）。signal 協定上無 reply，只保證
+ * 請求已送出。write/resize/eof/close 非阻塞、依呼叫順序排隊送出。
+ * on_closed 每 channel 只觸發一次（含 close 後 server 不回應時的
+ * grace abort）；user 指標須有效到 on_closed 為止。
+ */
+typedef struct CbRusshChannelCallbacks {
+    void (*on_data)(void *user, const uint8_t *data, int32_t len, int32_t is_stderr);
+    void (*on_exit)(void *user, int32_t status, const char *signal,
+                    int32_t core_dumped, const char *message);
+    void (*on_closed)(void *user, const char *error);
+} CbRusshChannelCallbacks;
+
+/* 開 channel，阻塞到 server 接受/拒絕。成功回 channel id（>0），失敗回 -1。 */
+int64_t cb_russh_open_channel(int64_t handle,
+                              const CbRusshChannelCallbacks *callbacks,
+                              void *user, char *err_buf, int32_t err_cap);
+
+int32_t cb_russh_channel_request_pty(int64_t channel_id, const char *term,
+                                     int32_t columns, int32_t rows,
+                                     int32_t width_px, int32_t height_px,
+                                     char *err_buf, int32_t err_cap);
+int32_t cb_russh_channel_request_shell(int64_t channel_id,
+                                       char *err_buf, int32_t err_cap);
+int32_t cb_russh_channel_exec(int64_t channel_id, const char *command,
+                              char *err_buf, int32_t err_cap);
+int32_t cb_russh_channel_request_subsystem(int64_t channel_id, const char *name,
+                                           char *err_buf, int32_t err_cap);
+int32_t cb_russh_channel_set_env(int64_t channel_id, const char *name,
+                                 const char *value,
+                                 char *err_buf, int32_t err_cap);
+/* signal_name 如 "TERM"/"SIGTERM"/"INT"；未知名稱以 custom signal 送出。 */
+int32_t cb_russh_channel_signal(int64_t channel_id, const char *signal_name,
+                                char *err_buf, int32_t err_cap);
+
+void cb_russh_channel_write(int64_t channel_id, const uint8_t *data, int32_t len);
+void cb_russh_channel_resize(int64_t channel_id, int32_t columns, int32_t rows,
+                             int32_t width_px, int32_t height_px);
+void cb_russh_channel_eof(int64_t channel_id);
+void cb_russh_channel_close(int64_t channel_id);
+
 #ifdef __cplusplus
 }
 #endif

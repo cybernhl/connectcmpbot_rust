@@ -3,8 +3,20 @@
 package idv.neo.communication.russh
 
 import idv.neo.communication.russh.cinterop.CbRusshCallbacks
+import idv.neo.communication.russh.cinterop.CbRusshChannelCallbacks
+import idv.neo.communication.russh.cinterop.cb_russh_channel_close
+import idv.neo.communication.russh.cinterop.cb_russh_channel_eof
+import idv.neo.communication.russh.cinterop.cb_russh_channel_exec
+import idv.neo.communication.russh.cinterop.cb_russh_channel_request_pty
+import idv.neo.communication.russh.cinterop.cb_russh_channel_request_shell
+import idv.neo.communication.russh.cinterop.cb_russh_channel_request_subsystem
+import idv.neo.communication.russh.cinterop.cb_russh_channel_resize
+import idv.neo.communication.russh.cinterop.cb_russh_channel_set_env
+import idv.neo.communication.russh.cinterop.cb_russh_channel_signal
+import idv.neo.communication.russh.cinterop.cb_russh_channel_write
 import idv.neo.communication.russh.cinterop.cb_russh_close
 import idv.neo.communication.russh.cinterop.cb_russh_connect
+import idv.neo.communication.russh.cinterop.cb_russh_open_channel
 import idv.neo.communication.russh.cinterop.cb_russh_resize
 import idv.neo.communication.russh.cinterop.cb_russh_write
 import kotlinx.cinterop.ByteVar
@@ -186,10 +198,152 @@ internal class CinteropRusshNativeBridge : RusshNativeBridge {
         cb_russh_close(handle)
     }
 
+    // ---- Channel 模型（批一）：request 阻塞等 server reply，被拒拋例外 ----
+
+    override fun openChannel(handle: Long, callbacks: RusshChannelCallbacks): Long = memScoped {
+        val holder = ChannelCallbackHolder(callbacks)
+        val stableRef = StableRef.create(holder)
+        holder.stableRef = stableRef
+
+        val table = alloc<CbRusshChannelCallbacks>()
+        table.on_data = staticCFunction { user, data, len, isStderr ->
+            val cb = channelHolderOf(user).callbacks
+            val bytes = if (data != null && len > 0) data.reinterpret<ByteVar>().readBytes(len) else ByteArray(0)
+            if (isStderr != 0) cb.onStderr(bytes) else cb.onData(bytes)
+        }
+        table.on_exit = staticCFunction { user, status, signal, coreDumped, message ->
+            channelHolderOf(user).callbacks.onExit(
+                status,
+                signal?.toKString(),
+                coreDumped != 0,
+                message?.toKString(),
+            )
+        }
+        table.on_closed = staticCFunction { user, error ->
+            val h = channelHolderOf(user)
+            try {
+                h.callbacks.onClosed(error?.toKString())
+            } finally {
+                h.dispose()
+            }
+        }
+
+        val errBuf = allocArray<ByteVar>(ERR_BUF_SIZE)
+        errBuf[0] = 0.toByte()
+        val channelId = cb_russh_open_channel(
+            handle,
+            table.ptr,
+            stableRef.asCPointer(),
+            errBuf,
+            ERR_BUF_SIZE,
+        )
+        if (channelId < 0) {
+            holder.dispose()
+            val message = errBuf.toKString().ifEmpty { "russh channel open failed" }
+            throw IllegalStateException(message)
+        }
+        channelId
+    }
+
+    /** request 類共用：Rust 回 -1 時以 err_buf 訊息拋例外，不假裝成功。 */
+    private fun channelRequest(call: (CPointer<ByteVar>, Int) -> Int) {
+        memScoped {
+            val errBuf = allocArray<ByteVar>(ERR_BUF_SIZE)
+            errBuf[0] = 0.toByte()
+            val rc = call(errBuf, ERR_BUF_SIZE)
+            if (rc != 0) {
+                val message = errBuf.toKString().ifEmpty { "russh channel request failed" }
+                throw IllegalStateException(message)
+            }
+        }
+    }
+
+    override fun channelRequestPty(
+        channelId: Long,
+        term: String,
+        columns: Int,
+        rows: Int,
+        widthPx: Int,
+        heightPx: Int,
+    ) {
+        channelRequest { errBuf, errCap ->
+            memScoped {
+                cb_russh_channel_request_pty(
+                    channelId, term.cstr, columns, rows, widthPx, heightPx, errBuf, errCap,
+                )
+            }
+        }
+    }
+
+    override fun channelRequestShell(channelId: Long) {
+        channelRequest { errBuf, errCap ->
+            cb_russh_channel_request_shell(channelId, errBuf, errCap)
+        }
+    }
+
+    override fun channelExec(channelId: Long, command: String) {
+        channelRequest { errBuf, errCap ->
+            memScoped { cb_russh_channel_exec(channelId, command.cstr, errBuf, errCap) }
+        }
+    }
+
+    override fun channelRequestSubsystem(channelId: Long, name: String) {
+        channelRequest { errBuf, errCap ->
+            memScoped {
+                cb_russh_channel_request_subsystem(channelId, name.cstr, errBuf, errCap)
+            }
+        }
+    }
+
+    override fun channelSetEnv(channelId: Long, name: String, value: String) {
+        channelRequest { errBuf, errCap ->
+            memScoped {
+                cb_russh_channel_set_env(channelId, name.cstr, value.cstr, errBuf, errCap)
+            }
+        }
+    }
+
+    override fun channelSignal(channelId: Long, signalName: String) {
+        channelRequest { errBuf, errCap ->
+            memScoped { cb_russh_channel_signal(channelId, signalName.cstr, errBuf, errCap) }
+        }
+    }
+
+    override fun channelWrite(channelId: Long, data: ByteArray) {
+        if (data.isEmpty()) return
+        data.usePinned { pinned ->
+            cb_russh_channel_write(channelId, pinned.addressOf(0).reinterpret(), data.size)
+        }
+    }
+
+    override fun channelResize(channelId: Long, columns: Int, rows: Int, widthPx: Int, heightPx: Int) {
+        cb_russh_channel_resize(channelId, columns, rows, widthPx, heightPx)
+    }
+
+    override fun channelEof(channelId: Long) {
+        cb_russh_channel_eof(channelId)
+    }
+
+    override fun channelClose(channelId: Long) {
+        cb_russh_channel_close(channelId)
+    }
+
     private companion object {
         const val ERR_BUF_SIZE = 1024
     }
 }
+
+/** Channel 版 StableRef 持有者：on_closed 後釋放；open 失敗時由 openChannel 釋放。 */
+private class ChannelCallbackHolder(val callbacks: RusshChannelCallbacks) {
+    var stableRef: StableRef<ChannelCallbackHolder>? = null
+    fun dispose() {
+        stableRef?.dispose()
+        stableRef = null
+    }
+}
+
+private fun channelHolderOf(user: COpaquePointer?): ChannelCallbackHolder =
+    user!!.asStableRef<ChannelCallbackHolder>().get()
 
 /** StableRef 持有者：on_closed 後釋放；connect 失敗時由 connect 釋放。 */
 private class CallbackHolder(val callbacks: RusshNativeCallbacks) {

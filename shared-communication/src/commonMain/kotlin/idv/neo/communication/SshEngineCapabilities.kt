@@ -7,13 +7,23 @@ package idv.neo.communication
  */
 object SshEngineCapabilities {
 
-    /** russh（JNI）目前範圍：認證三件套 + shell/PTY + keepalive + 壓縮。 */
+    /**
+     * russh 目前範圍：認證三件套 + shell/PTY + keepalive + 壓縮，
+     * 加 channel 模型（批一地基，0.0.Y）：多 channel 與
+     * exec/subsystem/env/signal，request 等 server reply、被拒拋例外
+     * （signal 協定上無 reply，只保證送出）。
+     */
     val RUSSH: Set<SshCapability> = setOf(
         SshCapability.AUTH_PASSWORD,
         SshCapability.AUTH_PUBLICKEY,
         SshCapability.AUTH_KEYBOARD_INTERACTIVE,
-        SshCapability.KEEPALIVE_CONFIG,
+        SshCapability.CHANNEL_EXEC,
+        SshCapability.CHANNEL_SUBSYSTEM,
+        SshCapability.CHANNEL_ENV,
+        SshCapability.CHANNEL_SIGNAL,
         SshCapability.COMPRESSION,
+        SshCapability.KEEPALIVE_CONFIG,
+        SshCapability.MULTI_CHANNEL,
     )
 
     /**

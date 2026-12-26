@@ -13,10 +13,15 @@
 //! SshCallbacks with runBlocking), so no private key material ever enters
 //! Rust: publickey signing is delegated via `signRequest`.
 //!
-//! Scope (first milestone): connect + host-key verify + password /
-//! publickey (external signer) / keyboard-interactive auth + PTY shell
-//! channel + resize + close. Forwarding/X11/agent/SFTP are not exposed
-//! here yet; the Kotlin layer reports them as UnsupportedSshFeature.
+//! Scope: connect + host-key verify + password / publickey (external
+//! signer) / keyboard-interactive auth + PTY shell channel + resize +
+//! close, plus the session+channel model (批一地基): extra channels
+//! with PTY/shell/exec/subsystem/env/signal requests. Channel requests
+//! wait for the server's success/failure reply (russh only enqueues the
+//! request; the reply arrives as ChannelMsg::Success/Failure on the
+//! read half, correlated FIFO here) and report rejection as an error,
+//! never fake success. Forwarding/X11/agent/SFTP are not exposed here
+//! yet; the Kotlin layer reports them as UnsupportedSshFeature.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -40,12 +45,17 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 // Callbacks: one trait, JNI and C ABI implementations
 // ---------------------------------------------------------------------------
 
-/// Synchronous callbacks into the host (Kotlin). Implementations bridge
-/// the suspend SshCallbacks with runBlocking on the calling tokio thread.
-trait Callbacks: Send + Sync {
+/// Per-channel events (main shell channel and every extra channel).
+/// `on_closed` fires exactly once per channel.
+trait ChannelCallbacks: Send + Sync {
     fn on_data(&self, data: &[u8], stderr: bool);
     fn on_exit(&self, status: i32, signal: Option<&str>, core_dumped: bool, message: Option<&str>);
     fn on_closed(&self, error: Option<&str>);
+}
+
+/// Synchronous callbacks into the host (Kotlin). Implementations bridge
+/// the suspend SshCallbacks with runBlocking on the calling tokio thread.
+trait Callbacks: ChannelCallbacks {
     fn verify_host_key(
         &self,
         hostname: &str,
@@ -93,7 +103,7 @@ impl JavaCallbacks {
 }
 
 #[cfg(feature = "jni")]
-impl Callbacks for JavaCallbacks {
+impl ChannelCallbacks for JavaCallbacks {
     fn on_data(&self, data: &[u8], stderr: bool) {
         self.with_env(|env, obj| {
             let arr = env.byte_array_from_slice(data).ok()?;
@@ -146,7 +156,10 @@ impl Callbacks for JavaCallbacks {
             Some(())
         });
     }
+}
 
+#[cfg(feature = "jni")]
+impl Callbacks for JavaCallbacks {
     fn verify_host_key(
         &self,
         hostname: &str,
@@ -743,41 +756,16 @@ fn start_session(params: &ConnectParams, callbacks: Arc<dyn Callbacks>) -> Resul
         .block_on(connect_async(params, callbacks.clone()))
         .map_err(|e| format!("russh connect failed: {e}"))?;
 
-    let (mut read_half, write_half) = channel.split();
-    let reader_callbacks = callbacks.clone();
-    runtime.spawn(async move {
-        let mut error: Option<String> = None;
-        loop {
-            match read_half.wait().await {
-                Some(ChannelMsg::Data { data }) => reader_callbacks.on_data(&data, false),
-                Some(ChannelMsg::ExtendedData { data, ext }) => {
-                    reader_callbacks.on_data(&data, ext == 1)
-                }
-                Some(ChannelMsg::ExitStatus { exit_status }) => {
-                    reader_callbacks.on_exit(exit_status as i32, None, false, None)
-                }
-                Some(ChannelMsg::ExitSignal {
-                    signal_name,
-                    core_dumped,
-                    error_message,
-                    ..
-                }) => reader_callbacks.on_exit(
-                    -1,
-                    Some(&format!("{signal_name:?}")),
-                    core_dumped,
-                    Some(&error_message),
-                ),
-                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) => break,
-                Some(ChannelMsg::OpenFailure(f)) => {
-                    error = Some(format!("channel open failure: {f:?}"));
-                    break;
-                }
-                Some(_) => {}
-                None => break,
-            }
-        }
-        reader_callbacks.on_closed(error.as_deref());
-    });
+    let (read_half, write_half) = channel.split();
+    // Main shell channel: PTY/shell requests were sent without waiting
+    // for replies during connect, so no pending-reply queue here.
+    spawn_channel_reader(
+        &runtime,
+        read_half,
+        callbacks.clone(),
+        None,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
 
     let session = Arc::new(Session {
         runtime,
@@ -813,6 +801,13 @@ fn session_resize(handle: i64, columns: i32, rows: i32, width_px: i32, height_px
 }
 
 fn session_close(handle: i64) {
+    // Extra channels die with the session runtime; drop their registry
+    // entries so stale channel ids cannot be reused after close. The
+    // host is expected to close channels first (Kotlin transport does).
+    channels()
+        .lock()
+        .unwrap()
+        .retain(|_, channel| channel.session_id != handle);
     let session = sessions().lock().unwrap().remove(&handle);
     if let Some(session) = session {
         // Drop the runtime off the calling thread; shutdown may block.
@@ -833,6 +828,341 @@ fn session_close(handle: i64) {
 
 fn get_session(handle: i64) -> Option<Arc<Session>> {
     sessions().lock().unwrap().get(&handle).cloned()
+}
+
+// ---------------------------------------------------------------------------
+// Channel model (批一地基): extra session channels on a connected session
+// ---------------------------------------------------------------------------
+
+use std::collections::VecDeque;
+use std::sync::atomic::AtomicBool;
+use tokio::sync::{mpsc, oneshot};
+
+/// How long a channel request waits for the server's success/failure
+/// reply before reporting an error instead of hanging forever.
+const CHANNEL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// After close() asks the server to close, how long to wait for the
+/// reader to end on its own before aborting it (callback cleanup).
+const CHANNEL_CLOSE_GRACE: Duration = Duration::from_secs(5);
+
+enum ChannelWriteMsg {
+    Data(Vec<u8>),
+    Resize(u32, u32, u32, u32),
+    Eof,
+    Close,
+}
+
+struct ChannelState {
+    session_id: i64,
+    writer: Arc<russh::ChannelWriteHalf<client::Msg>>,
+    /// FIFO of outstanding want_reply requests. russh request methods
+    /// only enqueue; ChannelMsg::Success/Failure on the read half are
+    /// the replies, in request order (SSH channel requests reply in
+    /// order). The reader resolves the front entry.
+    pending: Arc<tokio::sync::Mutex<VecDeque<oneshot::Sender<bool>>>>,
+    /// Serializes want_reply requests so at most one is outstanding:
+    /// reply correlation stays unambiguous even if the host races calls.
+    request_lock: tokio::sync::Mutex<()>,
+    /// Ordered write queue: a single writer task drains it, so data /
+    /// resize / eof / close reach the server in call order (spawn-per-
+    /// write would race on the multi-thread runtime).
+    write_tx: mpsc::UnboundedSender<ChannelWriteMsg>,
+    callbacks: Arc<dyn ChannelCallbacks>,
+    closed_fired: Arc<AtomicBool>,
+    reader_abort: Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+fn channels() -> &'static Mutex<HashMap<i64, Arc<ChannelState>>> {
+    static CHANNELS: OnceLock<Mutex<HashMap<i64, Arc<ChannelState>>>> = OnceLock::new();
+    CHANNELS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn get_channel(channel_id: i64) -> Option<Arc<ChannelState>> {
+    channels().lock().unwrap().get(&channel_id).cloned()
+}
+
+/// Reader task shared by the main shell channel and extra channels.
+/// Fires `on_closed` exactly once (guarded by `closed_fired`, shared
+/// with the close-grace abort path).
+fn spawn_channel_reader(
+    runtime: &tokio::runtime::Runtime,
+    mut read_half: russh::ChannelReadHalf,
+    callbacks: Arc<dyn ChannelCallbacks>,
+    pending: Option<Arc<tokio::sync::Mutex<VecDeque<oneshot::Sender<bool>>>>>,
+    closed_fired: Arc<AtomicBool>,
+) -> tokio::task::AbortHandle {
+    let task = runtime.spawn(async move {
+        let mut error: Option<String> = None;
+        loop {
+            match read_half.wait().await {
+                Some(ChannelMsg::Data { data }) => callbacks.on_data(&data, false),
+                Some(ChannelMsg::ExtendedData { data, ext }) => {
+                    callbacks.on_data(&data, ext == 1)
+                }
+                Some(ChannelMsg::Success) => {
+                    if let Some(pending) = &pending {
+                        if let Some(tx) = pending.lock().await.pop_front() {
+                            let _ = tx.send(true);
+                        }
+                    }
+                }
+                Some(ChannelMsg::Failure) => {
+                    if let Some(pending) = &pending {
+                        if let Some(tx) = pending.lock().await.pop_front() {
+                            let _ = tx.send(false);
+                        }
+                    }
+                }
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    callbacks.on_exit(exit_status as i32, None, false, None)
+                }
+                Some(ChannelMsg::ExitSignal {
+                    signal_name,
+                    core_dumped,
+                    error_message,
+                    ..
+                }) => callbacks.on_exit(
+                    -1,
+                    Some(&format!("{signal_name:?}")),
+                    core_dumped,
+                    Some(&error_message),
+                ),
+                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) => break,
+                Some(ChannelMsg::OpenFailure(f)) => {
+                    error = Some(format!("channel open failure: {f:?}"));
+                    break;
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        // Any request still waiting for a reply will never get one.
+        if let Some(pending) = &pending {
+            pending.lock().await.clear();
+        }
+        if !closed_fired.swap(true, Ordering::SeqCst) {
+            callbacks.on_closed(error.as_deref());
+        }
+    });
+    task.abort_handle()
+}
+
+/// Open an extra session channel. Blocks the calling thread until the
+/// server accepts/rejects the channel open; must not be called from a
+/// tokio worker thread of this session's runtime.
+fn session_open_channel(
+    session_id: i64,
+    callbacks: Arc<dyn ChannelCallbacks>,
+) -> Result<i64, String> {
+    let session = get_session(session_id)
+        .ok_or_else(|| format!("russh session {session_id} not found (closed?)"))?;
+    let channel = session
+        .runtime
+        .block_on(session.handle.channel_open_session())
+        .map_err(|e| format!("russh channel open failed: {e}"))?;
+    let (read_half, write_half) = channel.split();
+    let writer = Arc::new(write_half);
+    let pending = Arc::new(tokio::sync::Mutex::new(VecDeque::new()));
+    let closed_fired = Arc::new(AtomicBool::new(false));
+    let reader_abort = spawn_channel_reader(
+        &session.runtime,
+        read_half,
+        callbacks.clone(),
+        Some(pending.clone()),
+        closed_fired.clone(),
+    );
+    let (write_tx, mut write_rx) = mpsc::unbounded_channel::<ChannelWriteMsg>();
+    let queue_writer = writer.clone();
+    session.runtime.spawn(async move {
+        while let Some(msg) = write_rx.recv().await {
+            match msg {
+                ChannelWriteMsg::Data(bytes) => {
+                    let _ = queue_writer.data_bytes(bytes).await;
+                }
+                ChannelWriteMsg::Resize(cols, rows, width_px, height_px) => {
+                    let _ = queue_writer
+                        .window_change(cols, rows, width_px, height_px)
+                        .await;
+                }
+                ChannelWriteMsg::Eof => {
+                    let _ = queue_writer.eof().await;
+                }
+                ChannelWriteMsg::Close => {
+                    let _ = queue_writer.close().await;
+                    break;
+                }
+            }
+        }
+    });
+    let state = Arc::new(ChannelState {
+        session_id,
+        writer,
+        pending,
+        request_lock: tokio::sync::Mutex::new(()),
+        write_tx,
+        callbacks,
+        closed_fired,
+        reader_abort: Mutex::new(Some(reader_abort)),
+    });
+    let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+    channels().lock().unwrap().insert(id, state);
+    Ok(id)
+}
+
+enum ChannelRequest {
+    Pty { term: String, columns: u32, rows: u32, width_px: u32, height_px: u32 },
+    Shell,
+    Exec(String),
+    Subsystem(String),
+    Env(String, String),
+}
+
+impl ChannelRequest {
+    fn describe(&self) -> String {
+        match self {
+            ChannelRequest::Pty { .. } => "pty".into(),
+            ChannelRequest::Shell => "shell".into(),
+            ChannelRequest::Exec(cmd) => format!("exec '{cmd}'"),
+            ChannelRequest::Subsystem(name) => format!("subsystem '{name}'"),
+            ChannelRequest::Env(name, _) => format!("env '{name}'"),
+        }
+    }
+
+    async fn send(&self, writer: &russh::ChannelWriteHalf<client::Msg>) -> Result<(), russh::Error> {
+        match self {
+            ChannelRequest::Pty { term, columns, rows, width_px, height_px } => {
+                writer
+                    .request_pty(true, term, *columns, *rows, *width_px, *height_px, &[])
+                    .await
+            }
+            ChannelRequest::Shell => writer.request_shell(true).await,
+            ChannelRequest::Exec(cmd) => writer.exec(true, cmd.clone()).await,
+            ChannelRequest::Subsystem(name) => writer.request_subsystem(true, name.clone()).await,
+            ChannelRequest::Env(name, value) => {
+                writer.set_env(true, name.clone(), value.clone()).await
+            }
+        }
+    }
+}
+
+/// Send a want_reply channel request and block until the server's
+/// success/failure reply. Rejection and timeout are errors, never
+/// reported as success.
+fn channel_request(channel_id: i64, request: ChannelRequest) -> Result<(), String> {
+    let channel = get_channel(channel_id)
+        .ok_or_else(|| format!("russh channel {channel_id} not found (closed?)"))?;
+    let session = get_session(channel.session_id)
+        .ok_or_else(|| format!("russh session {} not found (closed?)", channel.session_id))?;
+    let describe = request.describe();
+    session.runtime.block_on(async {
+        let _guard = channel.request_lock.lock().await;
+        let (tx, rx) = oneshot::channel::<bool>();
+        channel.pending.lock().await.push_back(tx);
+        if let Err(e) = request.send(&channel.writer).await {
+            channel.pending.lock().await.pop_back();
+            return Err(format!("russh channel {describe} request send failed: {e}"));
+        }
+        match tokio::time::timeout(CHANNEL_REQUEST_TIMEOUT, rx).await {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => Err(format!(
+                "russh channel {describe} request rejected by server"
+            )),
+            Ok(Err(_)) => Err(format!(
+                "russh channel {describe} request failed: channel closed before reply"
+            )),
+            Err(_) => {
+                channel.pending.lock().await.pop_front();
+                Err(format!(
+                    "russh channel {describe} request timed out waiting for server reply"
+                ))
+            }
+        }
+    })
+}
+
+/// Signal requests carry no reply (RFC 4254 want_reply is FALSE), so
+/// this only proves the request was handed to the session, not that
+/// the remote process acted on it.
+fn channel_signal(channel_id: i64, signal_name: &str) -> Result<(), String> {
+    let channel = get_channel(channel_id)
+        .ok_or_else(|| format!("russh channel {channel_id} not found (closed?)"))?;
+    let session = get_session(channel.session_id)
+        .ok_or_else(|| format!("russh session {} not found (closed?)", channel.session_id))?;
+    let signal = parse_signal(signal_name)?;
+    let writer = channel.writer.clone();
+    session
+        .runtime
+        .block_on(async move { writer.signal(signal).await })
+        .map_err(|e| format!("russh channel signal '{signal_name}' send failed: {e}"))
+}
+
+fn parse_signal(name: &str) -> Result<russh::Sig, String> {
+    let upper = name.trim().to_ascii_uppercase();
+    let bare = upper.strip_prefix("SIG").unwrap_or(&upper);
+    if bare.is_empty() {
+        return Err("russh channel signal name is empty".into());
+    }
+    Ok(match bare {
+        "ABRT" => russh::Sig::ABRT,
+        "ALRM" => russh::Sig::ALRM,
+        "FPE" => russh::Sig::FPE,
+        "HUP" => russh::Sig::HUP,
+        "ILL" => russh::Sig::ILL,
+        "INT" => russh::Sig::INT,
+        "KILL" => russh::Sig::KILL,
+        "PIPE" => russh::Sig::PIPE,
+        "QUIT" => russh::Sig::QUIT,
+        "SEGV" => russh::Sig::SEGV,
+        "TERM" => russh::Sig::TERM,
+        "USR1" => russh::Sig::USR1,
+        other => russh::Sig::Custom(other.to_string()),
+    })
+}
+
+fn channel_write(channel_id: i64, bytes: Vec<u8>) {
+    if let Some(channel) = get_channel(channel_id) {
+        let _ = channel.write_tx.send(ChannelWriteMsg::Data(bytes));
+    }
+}
+
+fn channel_resize(channel_id: i64, columns: i32, rows: i32, width_px: i32, height_px: i32) {
+    if let Some(channel) = get_channel(channel_id) {
+        let _ = channel.write_tx.send(ChannelWriteMsg::Resize(
+            columns.max(1) as u32,
+            rows.max(1) as u32,
+            width_px.max(0) as u32,
+            height_px.max(0) as u32,
+        ));
+    }
+}
+
+fn channel_eof(channel_id: i64) {
+    if let Some(channel) = get_channel(channel_id) {
+        let _ = channel.write_tx.send(ChannelWriteMsg::Eof);
+    }
+}
+
+fn channel_close(channel_id: i64) {
+    let Some(channel) = channels().lock().unwrap().remove(&channel_id) else {
+        return;
+    };
+    let _ = channel.write_tx.send(ChannelWriteMsg::Eof);
+    let _ = channel.write_tx.send(ChannelWriteMsg::Close);
+    // If the server never closes its side, abort the reader after a
+    // grace period so on_closed still fires (host callback cleanup).
+    if let Some(session) = get_session(channel.session_id) {
+        session.runtime.spawn(async move {
+            tokio::time::sleep(CHANNEL_CLOSE_GRACE).await;
+            if !channel.closed_fired.swap(true, Ordering::SeqCst) {
+                if let Some(abort) = channel.reader_abort.lock().unwrap().take() {
+                    abort.abort();
+                }
+                channel.callbacks.on_closed(None);
+            }
+        });
+    } else if !channel.closed_fired.swap(true, Ordering::SeqCst) {
+        channel.callbacks.on_closed(None);
+    }
 }
 
 #[cfg(feature = "jni")]
@@ -871,6 +1201,181 @@ pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_close(
     session_close(handle);
 }
 
+/// Open an extra session channel; callbacks object implements
+/// RusshChannelCallbacks (onData/onStderr/onExit/onClosed).
+#[cfg(feature = "jni")]
+#[no_mangle]
+pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_openChannel(
+    mut env: JNIEnv,
+    _this: JObject,
+    handle: jlong,
+    callbacks_obj: JObject,
+) -> jlong {
+    let vm = match env.get_java_vm() {
+        Ok(vm) => vm,
+        Err(e) => {
+            throw(&mut env, &format!("get_java_vm failed: {e}"));
+            return -1;
+        }
+    };
+    let global = match env.new_global_ref(&callbacks_obj) {
+        Ok(g) => g,
+        Err(e) => {
+            throw(&mut env, &format!("new_global_ref failed: {e}"));
+            return -1;
+        }
+    };
+    let callbacks: Arc<dyn ChannelCallbacks> = Arc::new(JavaCallbacks { vm, obj: global });
+    match session_open_channel(handle, callbacks) {
+        Ok(id) => id,
+        Err(e) => {
+            throw(&mut env, &e);
+            -1
+        }
+    }
+}
+
+#[cfg(feature = "jni")]
+fn jni_channel_request(env: &mut JNIEnv, channel_id: jlong, request: ChannelRequest) {
+    if let Err(e) = channel_request(channel_id, request) {
+        throw(env, &e);
+    }
+}
+
+#[cfg(feature = "jni")]
+#[no_mangle]
+pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_channelRequestPty(
+    mut env: JNIEnv,
+    _this: JObject,
+    channel_id: jlong,
+    term: JString,
+    columns: jint,
+    rows: jint,
+    width_px: jint,
+    height_px: jint,
+) {
+    let term = jstring(&mut env, &term);
+    jni_channel_request(
+        &mut env,
+        channel_id,
+        ChannelRequest::Pty {
+            term,
+            columns: columns.max(1) as u32,
+            rows: rows.max(1) as u32,
+            width_px: width_px.max(0) as u32,
+            height_px: height_px.max(0) as u32,
+        },
+    );
+}
+
+#[cfg(feature = "jni")]
+#[no_mangle]
+pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_channelRequestShell(
+    mut env: JNIEnv,
+    _this: JObject,
+    channel_id: jlong,
+) {
+    jni_channel_request(&mut env, channel_id, ChannelRequest::Shell);
+}
+
+#[cfg(feature = "jni")]
+#[no_mangle]
+pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_channelExec(
+    mut env: JNIEnv,
+    _this: JObject,
+    channel_id: jlong,
+    command: JString,
+) {
+    let command = jstring(&mut env, &command);
+    jni_channel_request(&mut env, channel_id, ChannelRequest::Exec(command));
+}
+
+#[cfg(feature = "jni")]
+#[no_mangle]
+pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_channelRequestSubsystem(
+    mut env: JNIEnv,
+    _this: JObject,
+    channel_id: jlong,
+    name: JString,
+) {
+    let name = jstring(&mut env, &name);
+    jni_channel_request(&mut env, channel_id, ChannelRequest::Subsystem(name));
+}
+
+#[cfg(feature = "jni")]
+#[no_mangle]
+pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_channelSetEnv(
+    mut env: JNIEnv,
+    _this: JObject,
+    channel_id: jlong,
+    name: JString,
+    value: JString,
+) {
+    let name = jstring(&mut env, &name);
+    let value = jstring(&mut env, &value);
+    jni_channel_request(&mut env, channel_id, ChannelRequest::Env(name, value));
+}
+
+#[cfg(feature = "jni")]
+#[no_mangle]
+pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_channelSignal(
+    mut env: JNIEnv,
+    _this: JObject,
+    channel_id: jlong,
+    signal_name: JString,
+) {
+    let signal_name = jstring(&mut env, &signal_name);
+    if let Err(e) = channel_signal(channel_id, &signal_name) {
+        throw(&mut env, &e);
+    }
+}
+
+#[cfg(feature = "jni")]
+#[no_mangle]
+pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_channelWrite(
+    env: JNIEnv,
+    _this: JObject,
+    channel_id: jlong,
+    data: JByteArray,
+) {
+    let Ok(bytes) = env.convert_byte_array(&data) else { return };
+    channel_write(channel_id, bytes);
+}
+
+#[cfg(feature = "jni")]
+#[no_mangle]
+pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_channelResize(
+    _env: JNIEnv,
+    _this: JObject,
+    channel_id: jlong,
+    columns: jint,
+    rows: jint,
+    width_px: jint,
+    height_px: jint,
+) {
+    channel_resize(channel_id, columns, rows, width_px, height_px);
+}
+
+#[cfg(feature = "jni")]
+#[no_mangle]
+pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_channelEof(
+    _env: JNIEnv,
+    _this: JObject,
+    channel_id: jlong,
+) {
+    channel_eof(channel_id);
+}
+
+#[cfg(feature = "jni")]
+#[no_mangle]
+pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_channelClose(
+    _env: JNIEnv,
+    _this: JObject,
+    channel_id: jlong,
+) {
+    channel_close(channel_id);
+}
+
 // ---------------------------------------------------------------------------
 // C ABI entry points (iOS cinterop; see include/cb_russh.h)
 // ---------------------------------------------------------------------------
@@ -906,17 +1411,17 @@ type CKeyboardInteractive = unsafe extern "C" fn(
 /// Mirror of CbRusshCallbacks in include/cb_russh.h.
 #[repr(C)]
 pub struct CbRusshCallbacks {
-    on_data: Option<COnData>,
-    on_exit: Option<COnExit>,
-    on_closed: Option<COnClosed>,
-    verify_host_key: Option<CVerifyHostKey>,
-    on_banner: Option<COnBanner>,
-    on_auth_methods: Option<COnAuthMethods>,
-    on_connection_info: Option<COnConnectionInfo>,
-    password_needed: Option<CPasswordNeeded>,
-    public_keys_needed: Option<CPublicKeysNeeded>,
-    sign_request: Option<CSignRequest>,
-    keyboard_interactive: Option<CKeyboardInteractive>,
+    pub on_data: Option<COnData>,
+    pub on_exit: Option<COnExit>,
+    pub on_closed: Option<COnClosed>,
+    pub verify_host_key: Option<CVerifyHostKey>,
+    pub on_banner: Option<COnBanner>,
+    pub on_auth_methods: Option<COnAuthMethods>,
+    pub on_connection_info: Option<COnConnectionInfo>,
+    pub password_needed: Option<CPasswordNeeded>,
+    pub public_keys_needed: Option<CPublicKeysNeeded>,
+    pub sign_request: Option<CSignRequest>,
+    pub keyboard_interactive: Option<CKeyboardInteractive>,
 }
 
 struct CCallbacks {
@@ -938,7 +1443,7 @@ fn read_out(buf: &[u8], len: i32) -> Option<Vec<u8>> {
     Some(buf[..len as usize].to_vec())
 }
 
-impl Callbacks for CCallbacks {
+impl ChannelCallbacks for CCallbacks {
     fn on_data(&self, data: &[u8], stderr: bool) {
         if let Some(f) = self.callbacks.on_data {
             unsafe { f(self.user as *mut c_void, data.as_ptr(), data.len() as i32, stderr as i32) }
@@ -972,7 +1477,9 @@ impl Callbacks for CCallbacks {
             }
         }
     }
+}
 
+impl Callbacks for CCallbacks {
     fn verify_host_key(
         &self,
         hostname: &str,
@@ -1231,6 +1738,241 @@ pub extern "C" fn cb_russh_resize(handle: i64, columns: i32, rows: i32, width_px
 #[no_mangle]
 pub extern "C" fn cb_russh_close(handle: i64) {
     session_close(handle);
+}
+
+/// Mirror of CbRusshChannelCallbacks in include/cb_russh.h.
+#[repr(C)]
+pub struct CbRusshChannelCallbacks {
+    pub on_data: Option<COnData>,
+    pub on_exit: Option<COnExit>,
+    pub on_closed: Option<COnClosed>,
+}
+
+struct CChannelCallbacks {
+    callbacks: CbRusshChannelCallbacks,
+    user: usize,
+}
+
+impl ChannelCallbacks for CChannelCallbacks {
+    fn on_data(&self, data: &[u8], stderr: bool) {
+        if let Some(f) = self.callbacks.on_data {
+            unsafe { f(self.user as *mut c_void, data.as_ptr(), data.len() as i32, stderr as i32) }
+        }
+    }
+
+    fn on_exit(&self, status: i32, signal: Option<&str>, core_dumped: bool, message: Option<&str>) {
+        if let Some(f) = self.callbacks.on_exit {
+            let sig = signal.map(cstr);
+            let msg = message.map(cstr);
+            unsafe {
+                f(
+                    self.user as *mut c_void,
+                    status,
+                    sig.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                    core_dumped as i32,
+                    msg.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                )
+            }
+        }
+    }
+
+    fn on_closed(&self, error: Option<&str>) {
+        if let Some(f) = self.callbacks.on_closed {
+            let err = error.map(cstr);
+            unsafe {
+                f(
+                    self.user as *mut c_void,
+                    err.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                )
+            }
+        }
+    }
+}
+
+/// # Safety
+/// All pointers must follow include/cb_russh.h: callbacks/user valid
+/// until the channel's on_closed fires.
+#[no_mangle]
+pub unsafe extern "C" fn cb_russh_open_channel(
+    handle: i64,
+    callbacks: *const CbRusshChannelCallbacks,
+    user: *mut c_void,
+    err_buf: *mut c_char,
+    err_cap: i32,
+) -> i64 {
+    if callbacks.is_null() {
+        write_err(err_buf, err_cap, "cb_russh_open_channel: callbacks is null");
+        return -1;
+    }
+    let table = CbRusshChannelCallbacks {
+        on_data: (*callbacks).on_data,
+        on_exit: (*callbacks).on_exit,
+        on_closed: (*callbacks).on_closed,
+    };
+    let callbacks: Arc<dyn ChannelCallbacks> = Arc::new(CChannelCallbacks {
+        callbacks: table,
+        user: user as usize,
+    });
+    match session_open_channel(handle, callbacks) {
+        Ok(id) => id,
+        Err(e) => {
+            write_err(err_buf, err_cap, &e);
+            -1
+        }
+    }
+}
+
+unsafe fn c_channel_request(
+    channel_id: i64,
+    request: ChannelRequest,
+    err_buf: *mut c_char,
+    err_cap: i32,
+) -> i32 {
+    match channel_request(channel_id, request) {
+        Ok(()) => 0,
+        Err(e) => {
+            write_err(err_buf, err_cap, &e);
+            -1
+        }
+    }
+}
+
+/// # Safety
+/// String pointers must be NUL-terminated; err_buf/err_cap as in header.
+#[no_mangle]
+pub unsafe extern "C" fn cb_russh_channel_request_pty(
+    channel_id: i64,
+    term: *const c_char,
+    columns: i32,
+    rows: i32,
+    width_px: i32,
+    height_px: i32,
+    err_buf: *mut c_char,
+    err_cap: i32,
+) -> i32 {
+    c_channel_request(
+        channel_id,
+        ChannelRequest::Pty {
+            term: c_string(term),
+            columns: columns.max(1) as u32,
+            rows: rows.max(1) as u32,
+            width_px: width_px.max(0) as u32,
+            height_px: height_px.max(0) as u32,
+        },
+        err_buf,
+        err_cap,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cb_russh_channel_request_shell(
+    channel_id: i64,
+    err_buf: *mut c_char,
+    err_cap: i32,
+) -> i32 {
+    c_channel_request(channel_id, ChannelRequest::Shell, err_buf, err_cap)
+}
+
+/// # Safety
+/// String pointers must be NUL-terminated; err_buf/err_cap as in header.
+#[no_mangle]
+pub unsafe extern "C" fn cb_russh_channel_exec(
+    channel_id: i64,
+    command: *const c_char,
+    err_buf: *mut c_char,
+    err_cap: i32,
+) -> i32 {
+    c_channel_request(
+        channel_id,
+        ChannelRequest::Exec(c_string(command)),
+        err_buf,
+        err_cap,
+    )
+}
+
+/// # Safety
+/// String pointers must be NUL-terminated; err_buf/err_cap as in header.
+#[no_mangle]
+pub unsafe extern "C" fn cb_russh_channel_request_subsystem(
+    channel_id: i64,
+    name: *const c_char,
+    err_buf: *mut c_char,
+    err_cap: i32,
+) -> i32 {
+    c_channel_request(
+        channel_id,
+        ChannelRequest::Subsystem(c_string(name)),
+        err_buf,
+        err_cap,
+    )
+}
+
+/// # Safety
+/// String pointers must be NUL-terminated; err_buf/err_cap as in header.
+#[no_mangle]
+pub unsafe extern "C" fn cb_russh_channel_set_env(
+    channel_id: i64,
+    name: *const c_char,
+    value: *const c_char,
+    err_buf: *mut c_char,
+    err_cap: i32,
+) -> i32 {
+    c_channel_request(
+        channel_id,
+        ChannelRequest::Env(c_string(name), c_string(value)),
+        err_buf,
+        err_cap,
+    )
+}
+
+/// # Safety
+/// String pointers must be NUL-terminated; err_buf/err_cap as in header.
+#[no_mangle]
+pub unsafe extern "C" fn cb_russh_channel_signal(
+    channel_id: i64,
+    signal_name: *const c_char,
+    err_buf: *mut c_char,
+    err_cap: i32,
+) -> i32 {
+    match channel_signal(channel_id, &c_string(signal_name)) {
+        Ok(()) => 0,
+        Err(e) => {
+            write_err(err_buf, err_cap, &e);
+            -1
+        }
+    }
+}
+
+/// # Safety
+/// `data` must point to `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn cb_russh_channel_write(channel_id: i64, data: *const u8, len: i32) {
+    if data.is_null() || len <= 0 {
+        return;
+    }
+    let bytes = std::slice::from_raw_parts(data, len as usize).to_vec();
+    channel_write(channel_id, bytes);
+}
+
+#[no_mangle]
+pub extern "C" fn cb_russh_channel_resize(
+    channel_id: i64,
+    columns: i32,
+    rows: i32,
+    width_px: i32,
+    height_px: i32,
+) {
+    channel_resize(channel_id, columns, rows, width_px, height_px);
+}
+
+#[no_mangle]
+pub extern "C" fn cb_russh_channel_eof(channel_id: i64) {
+    channel_eof(channel_id);
+}
+
+#[no_mangle]
+pub extern "C" fn cb_russh_channel_close(channel_id: i64) {
+    channel_close(channel_id);
 }
 
 // Keep JClass referenced for future static entry points.

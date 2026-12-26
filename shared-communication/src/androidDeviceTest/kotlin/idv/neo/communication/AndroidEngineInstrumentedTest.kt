@@ -79,4 +79,33 @@ class AndroidEngineInstrumentedTest {
         println("ANDROID-RUSSH-OK")
         transport.close()
     }
+
+    /** 批一 channel 模型（Android JNI）：env + exec exit code。 */
+    @Test
+    fun russhChannelExecOnAndroid() = runBlocking {
+        val transport = RusshTransport()
+        withTimeout(60_000) {
+            transport.connect(
+                SshConnectionConfig(hostname = "10.0.2.2", port = 2222, username = "demo"),
+                passwordCallbacks(),
+            )
+        }
+        val channel = transport.openChannel()
+        val received = async {
+            val sb = StringBuilder()
+            channel.stdout.first { data ->
+                sb.append(data.decodeToString())
+                sb.contains("SMOKE-ENV:SMOKE_FOO=android")
+            }
+            sb.toString()
+        }
+        kotlinx.coroutines.delay(50)
+        channel.setEnv("SMOKE_FOO", "android")
+        channel.exec("echo-env")
+        assertTrue(withTimeout(30_000) { received.await() }.contains("SMOKE-EXEC:echo-env"))
+        assertEquals(SshExit.Status(0), withTimeout(30_000) { channel.exitInfo.await() })
+        channel.close()
+        println("ANDROID-RUSSH-CHANNEL-OK")
+        transport.close()
+    }
 }

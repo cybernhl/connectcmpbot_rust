@@ -34,6 +34,50 @@ internal interface RusshNativeBridge {
     fun resize(handle: Long, columns: Int, rows: Int, widthPx: Int, heightPx: Int)
 
     fun close(handle: Long)
+
+    // ---- Channel 模型（批一地基）----
+    // request 類方法阻塞到 server 回 success/failure，被拒/逾時拋例外
+    // （不假裝成功）；呼叫端須在 IO dispatcher 上呼叫，不得在 Rust
+    // callback thread 上呼叫。write/resize/eof/close 非阻塞依序排隊。
+
+    /** 開額外 session channel，阻塞到 server 接受/拒絕；回傳 channel id。 */
+    fun openChannel(handle: Long, callbacks: RusshChannelCallbacks): Long
+
+    fun channelRequestPty(
+        channelId: Long,
+        term: String,
+        columns: Int,
+        rows: Int,
+        widthPx: Int,
+        heightPx: Int,
+    )
+
+    fun channelRequestShell(channelId: Long)
+
+    fun channelExec(channelId: Long, command: String)
+
+    fun channelRequestSubsystem(channelId: Long, name: String)
+
+    fun channelSetEnv(channelId: Long, name: String, value: String)
+
+    /** signal 協定上無 reply，只保證請求已送出（見 Rust channel_signal）。 */
+    fun channelSignal(channelId: Long, signalName: String)
+
+    fun channelWrite(channelId: Long, data: ByteArray)
+
+    fun channelResize(channelId: Long, columns: Int, rows: Int, widthPx: Int, heightPx: Int)
+
+    fun channelEof(channelId: Long)
+
+    fun channelClose(channelId: Long)
+}
+
+/** 額外 channel 的 Rust 同步回呼；onClosed 每 channel 只觸發一次。 */
+internal interface RusshChannelCallbacks {
+    fun onData(data: ByteArray)
+    fun onStderr(data: ByteArray)
+    fun onExit(status: Int, signal: String?, coreDumped: Boolean, message: String?)
+    fun onClosed(error: String?)
 }
 
 internal expect fun createRusshNativeBridge(): RusshNativeBridge
@@ -46,11 +90,7 @@ internal expect fun createRusshNativeBridge(): RusshNativeBridge
 internal expect fun <T> runBlockingBridge(block: suspend () -> T): T
 
 /** Rust 側同步回呼。實作不得長時間阻塞以外的工作；suspend 橋接由 RusshTransport 處理。 */
-internal interface RusshNativeCallbacks {
-    fun onData(data: ByteArray)
-    fun onStderr(data: ByteArray)
-    fun onExit(status: Int, signal: String?, coreDumped: Boolean, message: String?)
-    fun onClosed(error: String?)
+internal interface RusshNativeCallbacks : RusshChannelCallbacks {
     fun verifyHostKey(
         hostname: String,
         port: Int,

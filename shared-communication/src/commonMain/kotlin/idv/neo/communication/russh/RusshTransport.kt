@@ -39,8 +39,10 @@ import kotlinx.coroutines.withContext
  *
  * 目前範圍：connect + host key 驗證回呼 + password / publickey（簽名外包）/
  * keyboard-interactive 認證 + PTY shell channel + resize + close，
- * keepalive 與壓縮可設定。Forwarding/X11/agent/SFTP/channel 額外開啟
- * 尚未暴露，呼叫時拋 [UnsupportedSshFeature]（engine=RUSSH），不假裝成功。
+ * keepalive 與壓縮可設定，及 channel 模型（批一）：[openChannel] 額外
+ * channel 的 PTY/shell/exec/subsystem/env/signal，request 等 server
+ * reply、被拒拋例外。Forwarding/X11/agent/SFTP 尚未暴露，呼叫時拋
+ * [UnsupportedSshFeature]（engine=RUSSH），不假裝成功。
  *
  * 私鑰不進 Rust：publickey 認證經 [SshCallbacks.onSignatureRequest] 外包簽名。
  *
@@ -72,6 +74,21 @@ class RusshTransport(
     private var handle: Long = -1L
 
     private val nativeBridge: RusshNativeBridge by lazy { createRusshNativeBridge() }
+
+    private val channelsMutex = kotlinx.coroutines.sync.Mutex()
+    private val openChannels = mutableSetOf<RusshChannel>()
+
+    /** 短臨界區（只動集合）；Rust callback thread 也會呼叫，故不用 suspend lock。 */
+    private fun <T> synchronizedChannels(block: () -> T): T {
+        while (!channelsMutex.tryLock()) {
+            // 臨界區極短，短暫自旋即可。
+        }
+        try {
+            return block()
+        } finally {
+            channelsMutex.unlock()
+        }
+    }
 
     override suspend fun connect(config: ConnectionConfig) {
         val callbacks = defaultCallbacks ?: object : SshCallbacks {
@@ -140,6 +157,9 @@ class RusshTransport(
     }
 
     override fun close() {
+        // 先關額外 channel（各自完成 exitInfo），再關 session。
+        val channelsToClose = synchronizedChannels { openChannels.toList().also { openChannels.clear() } }
+        channelsToClose.forEach { it.close() }
         val h = handle
         handle = -1L
         if (h >= 0) nativeBridge.close(h)
@@ -149,12 +169,154 @@ class RusshTransport(
         if (!_exitInfo.isCompleted) _exitInfo.complete(null)
     }
 
-    // ---- 尚未暴露的 SSH 專屬能力：明確拋不支援 ----
+    // ---- Channel 模型（批一地基）----
 
     override suspend fun openChannel(): SshChannel {
         requireCapability(SshCapability.MULTI_CHANNEL)
-        error("unreachable")
+        val h = handle
+        check(h >= 0 && _state.value == TransportState.Connected) {
+            "russh openChannel before connect"
+        }
+        // channel 物件先建（id 後填）：server 若立刻關 channel，
+        // callback 不會碰到未初始化的 lateinit。
+        val channel = RusshChannel()
+        val callbacks = object : RusshChannelCallbacks {
+            override fun onData(data: ByteArray) = channel.onData(data)
+            override fun onStderr(data: ByteArray) = channel.onStderr(data)
+            override fun onExit(
+                status: Int,
+                signal: String?,
+                coreDumped: Boolean,
+                message: String?,
+            ) = channel.onExit(status, signal, coreDumped, message)
+
+            override fun onClosed(error: String?) = channel.onClosed(error)
+        }
+        channel.channelId = withContext(russhIoDispatcher) {
+            nativeBridge.openChannel(h, callbacks)
+        }
+        synchronizedChannels { openChannels.add(channel) }
+        return channel
     }
+
+    /**
+     * 額外 session channel。request 類方法等 server reply、被拒拋例外；
+     * stdout/stderr 分流，exitInfo 在 exit-status/exit-signal 或 channel
+     * 關閉時完成。
+     */
+    private inner class RusshChannel : SshChannel {
+        @Volatile
+        var channelId: Long = -1L
+        private val _stdout = MutableSharedFlow<ByteArray>(extraBufferCapacity = 256)
+        override val stdout: SharedFlow<ByteArray> = _stdout.asSharedFlow()
+
+        private val _stderr = MutableSharedFlow<ByteArray>(extraBufferCapacity = 256)
+        override val stderr: SharedFlow<ByteArray> = _stderr.asSharedFlow()
+
+        private val _exitInfo = CompletableDeferred<SshExit?>()
+        override val exitInfo: Deferred<SshExit?> = _exitInfo
+
+        @Volatile
+        private var closed = false
+
+        fun onData(data: ByteArray) {
+            _stdout.tryEmit(data)
+        }
+
+        fun onStderr(data: ByteArray) {
+            _stderr.tryEmit(data)
+        }
+
+        fun onExit(status: Int, signal: String?, coreDumped: Boolean, message: String?) {
+            if (!_exitInfo.isCompleted) {
+                _exitInfo.complete(
+                    if (signal != null) {
+                        SshExit.Signal(signal, coreDumped, message ?: "")
+                    } else {
+                        SshExit.Status(status)
+                    }
+                )
+            }
+        }
+
+        fun onClosed(error: String?) {
+            closed = true
+            synchronizedChannels { openChannels.remove(this) }
+            if (!_exitInfo.isCompleted) _exitInfo.complete(null)
+        }
+
+        private fun checkOpen() {
+            check(!closed) { "russh channel already closed" }
+        }
+
+        override suspend fun requestPty(
+            term: String,
+            columns: Int,
+            rows: Int,
+            widthPx: Int,
+            heightPx: Int,
+        ) {
+            checkOpen()
+            withContext(russhIoDispatcher) {
+                nativeBridge.channelRequestPty(channelId, term, columns, rows, widthPx, heightPx)
+            }
+        }
+
+        override fun resize(columns: Int, rows: Int, widthPx: Int, heightPx: Int) {
+            if (closed) return
+            nativeBridge.channelResize(channelId, columns, rows, widthPx, heightPx)
+        }
+
+        override suspend fun requestShell() {
+            checkOpen()
+            withContext(russhIoDispatcher) { nativeBridge.channelRequestShell(channelId) }
+        }
+
+        override suspend fun exec(command: String) {
+            checkOpen()
+            withContext(russhIoDispatcher) { nativeBridge.channelExec(channelId, command) }
+        }
+
+        override suspend fun requestSubsystem(name: String) {
+            checkOpen()
+            withContext(russhIoDispatcher) {
+                nativeBridge.channelRequestSubsystem(channelId, name)
+            }
+        }
+
+        override suspend fun setEnv(name: String, value: String) {
+            checkOpen()
+            withContext(russhIoDispatcher) { nativeBridge.channelSetEnv(channelId, name, value) }
+        }
+
+        override suspend fun sendSignal(signalName: String) {
+            checkOpen()
+            withContext(russhIoDispatcher) { nativeBridge.channelSignal(channelId, signalName) }
+        }
+
+        override fun write(data: ByteArray) {
+            if (closed) return
+            nativeBridge.channelWrite(channelId, data)
+        }
+
+        override fun eof() {
+            if (closed) return
+            nativeBridge.channelEof(channelId)
+        }
+
+        override fun close() {
+            if (closed) {
+                if (!_exitInfo.isCompleted) _exitInfo.complete(null)
+                return
+            }
+            closed = true
+            synchronizedChannels { openChannels.remove(this) }
+            nativeBridge.channelClose(channelId)
+            if (!_exitInfo.isCompleted) _exitInfo.complete(null)
+        }
+    }
+
+    // ---- 尚未暴露的 SSH 專屬能力：明確拋不支援 ----
 
     override suspend fun forwardLocal(
         bindAddress: String,
