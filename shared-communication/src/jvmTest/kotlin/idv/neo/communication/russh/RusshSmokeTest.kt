@@ -234,6 +234,9 @@ class RusshSmokeTest {
 
         println("RUSSH-SMOKE-CHANNEL-OK")
         transport.close()
+        // Collector 的 collect 永不結束，不取消 runBlocking 會等子協程
+        // 永遠掛著（run 130-133 test step timeout 根因）。
+        scope.coroutineContext[kotlinx.coroutines.Job]?.children?.forEach { it.cancel() }
     }
 
     private fun sshString(bytes: ByteArray): ByteArray {
