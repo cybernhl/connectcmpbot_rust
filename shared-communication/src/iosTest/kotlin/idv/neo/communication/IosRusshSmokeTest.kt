@@ -376,7 +376,6 @@ class IosRusshSmokeTest {
             }
         })
         val channel = transport.openChannel()
-        @kotlin.concurrent.Volatile
         var collected = ""
         val collector = async {
             channel.stdout.collect { data ->
