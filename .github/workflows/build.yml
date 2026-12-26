@@ -70,14 +70,23 @@ jobs:
           set -o pipefail
           cargo build --release --manifest-path russh-ffi/Cargo.toml --all-targets 2>&1 | tee /tmp/cargo.log
 
-      # assemble（JVM jar + Android AAR，含 russh native）+ jvmTest
-      # （含 russh + cbssh 真連線 smoke：先起 russh_smoke_server，
-      # password/publickey/kbd/jump/forwarding/channel）。單一 gradle invocation 避免反覆 configure。
-      # 不用 continue-on-error：紅就是紅。
-      - name: Build and test (incl. russh smoke)
-        # 40 分鐘：cache 服務故障/冷 cache 時五 target cross native 全重建，
-        # 20 分鐘會在 assemble 階段 timeout（run 130 實證，非程式失敗）。
-        timeout-minutes: 40
+      # assemble（JVM jar + Android AAR，含 russh native 五 target cross）
+      # 與 jvmTest 拆兩 step：cache 服務故障/冷 cache 時 native 全重建
+      # 超過 40 分鐘（run 130/131/132 連續 timeout 實證，android/ios 同
+      # commit 綠、非程式失敗），assemble 給 90 分鐘、test 獨立 30 分鐘，
+      # hang 點可分辨。不用 continue-on-error：紅就是紅。
+      - name: Assemble (incl. cross native)
+        timeout-minutes: 90
+        shell: bash
+        run: |
+          set -o pipefail
+          ./gradlew :shared-communication:assemble :shared:assemble -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 -PcbTermNativeCross=zigbuild -PcbTermNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain --stacktrace 2>&1 | tee /tmp/assemble.log
+          echo "::notice::assemble done"
+
+      # jvmTest（含 russh + cbssh 真連線 smoke：先起 russh_smoke_server，
+      # password/publickey/kbd/jump/forwarding/channel）。
+      - name: Test (incl. russh smoke)
+        timeout-minutes: 30
         shell: bash
         run: |
           set -o pipefail
@@ -89,7 +98,7 @@ jobs:
           for i in $(seq 1 30); do grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log && break; sleep 1; done
           cat /tmp/smoke-server.log
           set +e
-          RUSSH_SMOKE_PORT=2222 RUSSH_SMOKE_PORT2=2223 ./gradlew :shared-communication:assemble :shared:assemble :shared-communication:cleanJvmTest :shared:cleanJvmTest :shared-communication:jvmTest :shared:jvmTest -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 -PcbTermNativeCross=zigbuild -PcbTermNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain --stacktrace 2>&1 | tee /tmp/build.log
+          RUSSH_SMOKE_PORT=2222 RUSSH_SMOKE_PORT2=2223 ./gradlew :shared-communication:cleanJvmTest :shared:cleanJvmTest :shared-communication:jvmTest :shared:jvmTest -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 -PcbTermNativeCross=zigbuild -PcbTermNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain --stacktrace 2>&1 | tee /tmp/build.log
           RC=${PIPESTATUS[0]}
           set -e
           echo "::notice::gradle rc=$RC"
@@ -176,7 +185,7 @@ jobs:
         if: failure()
         shell: bash
         run: |
-          for f in /tmp/cargo.log /tmp/build.log /tmp/test.log /tmp/smoke.log /tmp/publish.log; do
+          for f in /tmp/cargo.log /tmp/assemble.log /tmp/build.log /tmp/test.log /tmp/smoke.log /tmp/publish.log; do
             [ -f "$f" ] || continue
             # 單一 annotation（%0A 換行）避免每步 annotation 上限吃掉後段；
             # 取尾段，真正的 FAILURE 細節在 log 後面。
