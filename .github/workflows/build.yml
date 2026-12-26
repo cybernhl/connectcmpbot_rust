@@ -75,7 +75,9 @@ jobs:
       # password/publickey/kbd/jump/forwarding/channel）。單一 gradle invocation 避免反覆 configure。
       # 不用 continue-on-error：紅就是紅。
       - name: Build and test (incl. russh smoke)
-        timeout-minutes: 20
+        # 40 分鐘：cache 服務故障/冷 cache 時五 target cross native 全重建，
+        # 20 分鐘會在 assemble 階段 timeout（run 130 實證，非程式失敗）。
+        timeout-minutes: 40
         shell: bash
         run: |
           set -o pipefail
