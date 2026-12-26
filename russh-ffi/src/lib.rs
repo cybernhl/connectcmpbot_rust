@@ -49,9 +49,13 @@
 //! Desktop, Android/iOS report it unsupported), and agent forwarding
 //! (auth-agent-req on the main channel; server-opened agent channels
 //! are relayed to the Kotlin SshAgentProvider with a hand-written
-//! agent protocol: identities + sign, everything else failure).
-//! X11/SFTP are not exposed here yet; the Kotlin layer reports them
-//! as UnsupportedSshFeature.
+//! agent protocol: identities + sign, everything else failure),
+//! plus 批五 SFTP: russh-sftp RawSftpSession behind a 3-entry ffi
+//! surface (open/request/close) with a binary op codec shared with
+//! Kotlin RusshSftpCodec; server status replies keep their status
+//! code in the error prefix for Kotlin SftpResult classification.
+//! X11 is not exposed here yet; the Kotlin layer reports it as
+//! UnsupportedSshFeature.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -2401,6 +2405,7 @@ fn session_close(handle: i64) {
         .unwrap()
         .retain(|_, channel| channel.session_id != handle);
     stop_session_forwards(handle);
+    stop_session_sftp(handle);
     let session = sessions().lock().unwrap().remove(&handle);
     if let Some(session) = session {
         session.remote_routes.lock().unwrap().clear();
@@ -3503,6 +3508,445 @@ pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_channelClose
     channel_close(channel_id);
 }
 
+// ---------------------------------------------------------------------------
+// SFTP (批五): russh-sftp RawSftpSession behind a 3-entry ffi surface
+// ---------------------------------------------------------------------------
+//
+// Selection (docs/SFTP.md): russh-sftp 4.0 RawSftpSession maps 1:1
+// onto the cbssh sshlib SftpClient shape (handle + offset read/write,
+// optional attrs, status codes), is russh-version-decoupled (russh
+// is only its dev-dependency, so it coexists with the cybernhl fork
+// rev), and its server Handler doubles as the smoke-server SFTP
+// subsystem. Hand-writing the SFTPv3 wire protocol would duplicate
+// ~2k lines of packet framing/pipelining for no interface gain.
+//
+// ffi surface is deliberately 3 entries (open / request / close):
+// the 18 ops travel in the binary codec documented in Kotlin
+// RusshSftpCodec, so JNI and C ABI cannot drift apart per-op.
+// Errors carry a machine-readable prefix for Kotlin SftpResult
+// classification: "SFTP_STATUS\t<code>\t<message>" for server
+// status replies, "SFTP_PROTOCOL\t<message>" for malformed packets,
+// "SFTP_IO\t<message>" for transport/timeout failures.
+
+use russh_sftp::client::{error::Error as SftpError, RawSftpSession};
+use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
+
+struct SftpState {
+    session_id: i64,
+    raw: Arc<RawSftpSession>,
+}
+
+fn sftp_sessions() -> &'static Mutex<HashMap<i64, Arc<SftpState>>> {
+    static SFTP_SESSIONS: OnceLock<Mutex<HashMap<i64, Arc<SftpState>>>> = OnceLock::new();
+    SFTP_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn get_sftp(sftp_id: i64) -> Option<Arc<SftpState>> {
+    sftp_sessions().lock().unwrap().get(&sftp_id).cloned()
+}
+
+/// Close every SFTP session belonging to an SSH session (session_close).
+fn stop_session_sftp(session_id: i64) {
+    let removed: Vec<Arc<SftpState>> = {
+        let mut map = sftp_sessions().lock().unwrap();
+        let ids: Vec<i64> = map
+            .iter()
+            .filter(|(_, state)| state.session_id == session_id)
+            .map(|(id, _)| *id)
+            .collect();
+        ids.into_iter().filter_map(|id| map.remove(&id)).collect()
+    };
+    for state in removed {
+        let _ = state.raw.close_session();
+    }
+}
+
+fn sftp_error_string(error: &SftpError) -> String {
+    match error {
+        SftpError::Status(status) => format!(
+            "SFTP_STATUS\t{}\t{}",
+            status.status_code as u32, status.error_message
+        ),
+        SftpError::UnexpectedPacket => {
+            "SFTP_PROTOCOL\tunexpected SFTP packet from server".into()
+        }
+        SftpError::UnexpectedBehavior(message) => {
+            format!("SFTP_PROTOCOL\t{message}")
+        }
+        SftpError::Timeout => "SFTP_IO\tSFTP request timed out".into(),
+        SftpError::Limited(message) => format!("SFTP_IO\tSFTP limit exceeded: {message}"),
+        SftpError::IO(message) => format!("SFTP_IO\t{message}"),
+    }
+}
+
+/// Open an SFTP session: new session channel, subsystem "sftp"
+/// request (waits for the server reply; rejection is an error, never
+/// fake success), then SFTP INIT negotiation. Blocks the calling
+/// thread; must not be called from a tokio worker of this session.
+fn open_sftp(session_id: i64) -> Result<(i64, u32), String> {
+    let session = get_session(session_id)
+        .ok_or_else(|| format!("SFTP_IO\trussh session {session_id} not found (closed?)"))?;
+    let (raw, version) = session.runtime.block_on(async {
+        let mut channel = session
+            .handle
+            .channel_open_session()
+            .await
+            .map_err(|e| format!("SFTP_IO\trussh SFTP channel open failed: {e}"))?;
+        channel
+            .request_subsystem(true, "sftp")
+            .await
+            .map_err(|e| format!("SFTP_IO\trussh SFTP subsystem request failed: {e}"))?;
+        // Wait for the subsystem reply before handing the channel to
+        // the SFTP stream, so a rejection is reported here instead
+        // of as a protocol error on INIT.
+        let deadline = tokio::time::Instant::now() + CHANNEL_REQUEST_TIMEOUT;
+        loop {
+            match tokio::time::timeout_at(deadline, channel.wait()).await {
+                Ok(Some(ChannelMsg::Success)) => break,
+                Ok(Some(ChannelMsg::Failure)) => {
+                    return Err(
+                        "SFTP_IO\tserver rejected the sftp subsystem request".into()
+                    );
+                }
+                Ok(Some(ChannelMsg::Eof)) | Ok(Some(ChannelMsg::Close)) | Ok(None) => {
+                    return Err(
+                        "SFTP_IO\tchannel closed before sftp subsystem reply".into()
+                    );
+                }
+                Ok(Some(_)) => continue,
+                Err(_) => {
+                    return Err(
+                        "SFTP_IO\ttimed out waiting for sftp subsystem reply".into()
+                    );
+                }
+            }
+        }
+        let raw = RawSftpSession::new(channel.into_stream());
+        raw.set_timeout(30);
+        let version = raw
+            .init()
+            .await
+            .map_err(|e| sftp_error_string(&e))?;
+        Ok::<_, String>((raw, version.version))
+    })?;
+    let state = Arc::new(SftpState {
+        session_id,
+        raw: Arc::new(raw),
+    });
+    let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+    sftp_sessions().lock().unwrap().insert(id, state);
+    Ok((id, version))
+}
+
+fn sftp_close(sftp_id: i64) {
+    if let Some(state) = sftp_sessions().lock().unwrap().remove(&sftp_id) {
+        let _ = state.raw.close_session();
+    }
+}
+
+// Codec reader/writer mirroring Kotlin RusshSftpCodec (big-endian).
+struct SftpReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SftpReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn take(&mut self, count: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(count)
+            .filter(|end| *end <= self.data.len())
+            .ok_or_else(|| "SFTP_PROTOCOL\ttruncated SFTP ffi request".to_string())?;
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn i64(&mut self) -> Result<i64, String> {
+        Ok(i64::from_be_bytes(self.take(8)?.try_into().unwrap()))
+    }
+
+    fn bytes(&mut self) -> Result<Vec<u8>, String> {
+        let length = self.u32()? as usize;
+        Ok(self.take(length)?.to_vec())
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        String::from_utf8(self.bytes()?)
+            .map_err(|_| "SFTP_PROTOCOL\tSFTP ffi request string is not UTF-8".into())
+    }
+
+    fn attrs(&mut self) -> Result<FileAttributes, String> {
+        let mask = self.u8()?;
+        let mut attrs = FileAttributes::default();
+        if mask & 1 != 0 {
+            attrs.size = Some(self.i64()? as u64);
+        }
+        if mask & 2 != 0 {
+            attrs.uid = Some(self.u32()?);
+        }
+        if mask & 4 != 0 {
+            attrs.gid = Some(self.u32()?);
+        }
+        if mask & 8 != 0 {
+            attrs.permissions = Some(self.u32()?);
+        }
+        if mask & 16 != 0 {
+            attrs.atime = Some(self.u32()?);
+        }
+        if mask & 32 != 0 {
+            attrs.mtime = Some(self.u32()?);
+        }
+        Ok(attrs)
+    }
+}
+
+fn sftp_write_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+fn sftp_write_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    sftp_write_u32(out, bytes.len() as u32);
+    out.extend_from_slice(bytes);
+}
+
+fn sftp_write_attrs(out: &mut Vec<u8>, attrs: &FileAttributes) {
+    let mut mask = 0u8;
+    if attrs.size.is_some() {
+        mask |= 1;
+    }
+    if attrs.uid.is_some() {
+        mask |= 2;
+    }
+    if attrs.gid.is_some() {
+        mask |= 4;
+    }
+    if attrs.permissions.is_some() {
+        mask |= 8;
+    }
+    if attrs.atime.is_some() {
+        mask |= 16;
+    }
+    if attrs.mtime.is_some() {
+        mask |= 32;
+    }
+    out.push(mask);
+    if let Some(size) = attrs.size {
+        out.extend_from_slice(&(size as i64).to_be_bytes());
+    }
+    for value in [attrs.uid, attrs.gid, attrs.permissions, attrs.atime, attrs.mtime] {
+        if let Some(value) = value {
+            sftp_write_u32(out, value);
+        }
+    }
+}
+
+/// Execute one codec-encoded SFTP op and return the codec-encoded
+/// response payload. Blocks the calling thread on the session
+/// runtime; concurrent calls pipeline via SFTP request ids.
+fn sftp_request(sftp_id: i64, request: &[u8]) -> Result<Vec<u8>, String> {
+    let state = get_sftp(sftp_id)
+        .ok_or_else(|| format!("SFTP_IO\trussh SFTP session {sftp_id} not found (closed?)"))?;
+    let session = get_session(state.session_id).ok_or_else(|| {
+        format!(
+            "SFTP_IO\trussh session {} not found (closed?)",
+            state.session_id
+        )
+    })?;
+    let mut reader = SftpReader::new(request);
+    let op = reader.u8()?;
+    let raw = state.raw.clone();
+    session.runtime.block_on(async move {
+        let mut out: Vec<u8> = Vec::new();
+        match op {
+            // open: path, flags, attrs -> handle
+            1 => {
+                let path = reader.string()?;
+                let flags = OpenFlags::from_bits_truncate(reader.u32()?);
+                let attrs = reader.attrs()?;
+                let handle = raw
+                    .open(path, flags, attrs)
+                    .await
+                    .map_err(|e| sftp_error_string(&e))?;
+                sftp_write_bytes(&mut out, handle.handle.as_ref());
+            }
+            // close handle
+            2 => {
+                let handle = reader.bytes()?;
+                raw.close(handle)
+                    .await
+                    .map_err(|e| sftp_error_string(&e))?;
+            }
+            // read: handle, offset, len -> 0+data | 1 (EOF)
+            3 => {
+                let handle = reader.bytes()?;
+                let offset = reader.i64()?;
+                let length = reader.u32()?;
+                if offset < 0 {
+                    return Err("SFTP_PROTOCOL\tnegative SFTP read offset".into());
+                }
+                match raw.read(handle, offset as u64, length).await {
+                    Ok(data) => {
+                        out.push(0);
+                        sftp_write_bytes(&mut out, &data.data);
+                    }
+                    Err(SftpError::Status(status))
+                        if status.status_code == StatusCode::Eof =>
+                    {
+                        out.push(1);
+                    }
+                    Err(e) => return Err(sftp_error_string(&e)),
+                }
+            }
+            // write: handle, offset, data
+            4 => {
+                let handle = reader.bytes()?;
+                let offset = reader.i64()?;
+                let data = reader.bytes()?;
+                if offset < 0 {
+                    return Err("SFTP_PROTOCOL\tnegative SFTP write offset".into());
+                }
+                raw.write(handle, offset as u64, data)
+                    .await
+                    .map_err(|e| sftp_error_string(&e))?;
+            }
+            // stat / lstat: path -> attrs
+            5 | 6 => {
+                let path = reader.string()?;
+                let attrs = if op == 5 {
+                    raw.stat(path).await
+                } else {
+                    raw.lstat(path).await
+                }
+                .map_err(|e| sftp_error_string(&e))?;
+                sftp_write_attrs(&mut out, &attrs.attrs);
+            }
+            // fstat: handle -> attrs
+            7 => {
+                let handle = reader.bytes()?;
+                let attrs = raw
+                    .fstat(handle)
+                    .await
+                    .map_err(|e| sftp_error_string(&e))?;
+                sftp_write_attrs(&mut out, &attrs.attrs);
+            }
+            // setstat: path, attrs
+            8 => {
+                let path = reader.string()?;
+                let attrs = reader.attrs()?;
+                raw.setstat(path, attrs)
+                    .await
+                    .map_err(|e| sftp_error_string(&e))?;
+            }
+            // fsetstat: handle, attrs
+            9 => {
+                let handle = reader.bytes()?;
+                let attrs = reader.attrs()?;
+                raw.fsetstat(handle, attrs)
+                    .await
+                    .map_err(|e| sftp_error_string(&e))?;
+            }
+            // opendir: path -> handle
+            10 => {
+                let path = reader.string()?;
+                let handle = raw
+                    .opendir(path)
+                    .await
+                    .map_err(|e| sftp_error_string(&e))?;
+                sftp_write_bytes(&mut out, handle.handle.as_ref());
+            }
+            // readdir: handle -> 0+entries | 1 (EOF)
+            11 => {
+                let handle = reader.bytes()?;
+                match raw.readdir(handle).await {
+                    Ok(name) => {
+                        out.push(0);
+                        sftp_write_u32(&mut out, name.files.len() as u32);
+                        for file in &name.files {
+                            sftp_write_bytes(&mut out, file.filename.as_bytes());
+                            sftp_write_bytes(&mut out, file.longname.as_bytes());
+                            sftp_write_attrs(&mut out, &file.attrs);
+                        }
+                    }
+                    Err(SftpError::Status(status))
+                        if status.status_code == StatusCode::Eof =>
+                    {
+                        out.push(1);
+                    }
+                    Err(e) => return Err(sftp_error_string(&e)),
+                }
+            }
+            // mkdir: path, attrs
+            12 => {
+                let path = reader.string()?;
+                let attrs = reader.attrs()?;
+                raw.mkdir(path, attrs)
+                    .await
+                    .map_err(|e| sftp_error_string(&e))?;
+            }
+            // rmdir / remove: path
+            13 | 14 => {
+                let path = reader.string()?;
+                if op == 13 {
+                    raw.rmdir(path).await
+                } else {
+                    raw.remove(path).await
+                }
+                .map_err(|e| sftp_error_string(&e))?;
+            }
+            // rename: old, new
+            15 => {
+                let old_path = reader.string()?;
+                let new_path = reader.string()?;
+                raw.rename(old_path, new_path)
+                    .await
+                    .map_err(|e| sftp_error_string(&e))?;
+            }
+            // realpath / readlink: path -> string
+            16 | 17 => {
+                let path = reader.string()?;
+                let name = if op == 16 {
+                    raw.realpath(path).await
+                } else {
+                    raw.readlink(path).await
+                }
+                .map_err(|e| sftp_error_string(&e))?;
+                let value = name
+                    .files
+                    .first()
+                    .map(|file| file.filename.as_str())
+                    .unwrap_or_default();
+                sftp_write_bytes(&mut out, value.as_bytes());
+            }
+            // symlink: target, link (interface order; russh-sftp
+            // takes linkpath first, swapped here and only here)
+            18 => {
+                let target_path = reader.string()?;
+                let link_path = reader.string()?;
+                raw.symlink(link_path, target_path)
+                    .await
+                    .map_err(|e| sftp_error_string(&e))?;
+            }
+            other => {
+                return Err(format!("SFTP_PROTOCOL\tunknown SFTP ffi op {other}"));
+            }
+        }
+        Ok(out)
+    })
+}
+
 /// Forwarding (批三) JNI: returns long[]{forwardId, boundPort};
 /// failures throw RuntimeException (never fake success).
 #[cfg(feature = "jni")]
@@ -3619,6 +4063,79 @@ pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_requestAgent
     if let Err(e) = request_agent_forwarding(handle, provider) {
         throw(&mut env, &e);
     }
+}
+
+/// SFTP (批五) JNI: openSftp returns long[]{sftpId, protocolVersion};
+/// sftpRequest takes/returns codec payloads (Kotlin RusshSftpCodec).
+/// Failures throw RuntimeException with the SFTP_STATUS/PROTOCOL/IO
+/// prefix intact for Kotlin SftpResult classification.
+#[cfg(feature = "jni")]
+#[no_mangle]
+pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_openSftp(
+    mut env: JNIEnv,
+    _this: JObject,
+    handle: jlong,
+) -> jni::sys::jlongArray {
+    match open_sftp(handle) {
+        Ok((id, version)) => {
+            let Ok(arr) = env.new_long_array(2) else {
+                throw(&mut env, "russh openSftp: new_long_array failed");
+                return std::ptr::null_mut();
+            };
+            if env
+                .set_long_array_region(&arr, 0, &[id, version as i64])
+                .is_err()
+            {
+                throw(&mut env, "russh openSftp: set_long_array_region failed");
+                return std::ptr::null_mut();
+            }
+            arr.into_raw()
+        }
+        Err(e) => {
+            throw(&mut env, &e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[cfg(feature = "jni")]
+#[no_mangle]
+pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_sftpRequest(
+    mut env: JNIEnv,
+    _this: JObject,
+    sftp_id: jlong,
+    request: JByteArray,
+) -> jni::sys::jbyteArray {
+    let request_bytes = match env.convert_byte_array(&request) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            throw(&mut env, &format!("SFTP_PROTOCOL\tbad SFTP request bytes: {e}"));
+            return std::ptr::null_mut();
+        }
+    };
+    match sftp_request(sftp_id, &request_bytes) {
+        Ok(response) => match env.byte_array_from_slice(&response) {
+            Ok(arr) => arr.into_raw(),
+            Err(e) => {
+                throw(&mut env, &format!("SFTP_IO\tSFTP response alloc failed: {e}"));
+                std::ptr::null_mut()
+            }
+        },
+        Err(e) => {
+            throw(&mut env, &e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[cfg(feature = "jni")]
+#[no_mangle]
+pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_sftpClose(
+    _env: JNIEnv,
+    _this: JObject,
+    sftp_id: jlong,
+) {
+    sftp_close(sftp_id);
 }
 
 // ---------------------------------------------------------------------------
@@ -4500,6 +5017,90 @@ pub unsafe extern "C" fn cb_russh_request_agent_forwarding(
             -1
         }
     }
+}
+
+/// SFTP (批五) C ABI: see include/cb_russh.h. Response payload is
+/// Rust-allocated; the caller releases it with
+/// cb_russh_sftp_free_buffer(ptr, len) passing the exact length.
+///
+/// # Safety
+/// All pointers must follow include/cb_russh.h.
+#[no_mangle]
+pub unsafe extern "C" fn cb_russh_open_sftp(
+    handle: i64,
+    out_version: *mut i32,
+    err_buf: *mut c_char,
+    err_cap: i32,
+) -> i64 {
+    match open_sftp(handle) {
+        Ok((id, version)) => {
+            if !out_version.is_null() {
+                *out_version = version as i32;
+            }
+            id
+        }
+        Err(e) => {
+            write_err(err_buf, err_cap, &e);
+            -1
+        }
+    }
+}
+
+/// # Safety
+/// All pointers must follow include/cb_russh.h.
+#[no_mangle]
+pub unsafe extern "C" fn cb_russh_sftp_request(
+    sftp_id: i64,
+    request: *const u8,
+    request_len: i32,
+    out: *mut *mut u8,
+    out_len: *mut i32,
+    err_buf: *mut c_char,
+    err_cap: i32,
+) -> i32 {
+    if out.is_null() || out_len.is_null() {
+        write_err(err_buf, err_cap, "SFTP_PROTOCOL\tcb_russh_sftp_request: out is null");
+        return -1;
+    }
+    *out = std::ptr::null_mut();
+    *out_len = 0;
+    let request_bytes: &[u8] = if request.is_null() || request_len <= 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(request, request_len as usize)
+    };
+    match sftp_request(sftp_id, request_bytes) {
+        Ok(response) => {
+            if response.is_empty() {
+                return 0;
+            }
+            let len = response.len();
+            let boxed = response.into_boxed_slice();
+            *out = Box::into_raw(boxed) as *mut u8;
+            *out_len = len as i32;
+            0
+        }
+        Err(e) => {
+            write_err(err_buf, err_cap, &e);
+            -1
+        }
+    }
+}
+
+/// # Safety
+/// `ptr`/`len` must be exactly what cb_russh_sftp_request returned.
+#[no_mangle]
+pub unsafe extern "C" fn cb_russh_sftp_free_buffer(ptr: *mut u8, len: i32) {
+    if ptr.is_null() || len <= 0 {
+        return;
+    }
+    let slice = std::slice::from_raw_parts_mut(ptr, len as usize);
+    drop(Box::from_raw(slice as *mut [u8]));
+}
+
+#[no_mangle]
+pub extern "C" fn cb_russh_sftp_close(sftp_id: i64) {
+    sftp_close(sftp_id);
 }
 
 #[cfg(test)]

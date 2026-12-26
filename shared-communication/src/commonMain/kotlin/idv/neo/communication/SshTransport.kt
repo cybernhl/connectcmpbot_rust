@@ -464,6 +464,16 @@ interface SshTransport : CommunicationTransport {
 
     suspend fun requestX11(singleConnection: Boolean = false)
     suspend fun requestAgentForwarding(provider: SshAgentProvider)
+
+    /**
+     * 開 SFTP session（批五，capability [SshCapability.SFTP]，
+     * 形狀對齊 cbssh sshlib openSftp，見 Sftp.kt）。
+     * 引擎不支援時拋 [UnsupportedSshFeature]、未連線拋
+     * IllegalStateException；subsystem 被拒等連線後失敗以
+     * [SftpResult] 回報。每次呼叫開一條新 channel/session，
+     * 用完 [SftpClient.close]。
+     */
+    suspend fun openSftp(): SftpResult<SftpClient>
 }
 
 /** 已完成（null）的 exitInfo，給 fake/stub 用。 */

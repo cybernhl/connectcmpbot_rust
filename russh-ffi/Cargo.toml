@@ -34,6 +34,11 @@ russh = { git = "https://github.com/cybernhl/russh", rev = "44cdd087752f990b02e3
     "key-encryption",
     "hash-sha1",
 ] }
+# SFTP（批五選型，docs/SFTP.md）：russh-sftp RawSftpSession 與 cbssh
+# sshlib SftpClient 形狀 1:1；russh 只在其 dev-dependencies，
+# 與 cybernhl fork rev 無版本統一衝突。server Handler 同時供
+# smoke server 的 sftp subsystem。
+russh-sftp = "4.0.0"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util"] }
 jni = { version = "0.21", optional = true }
 

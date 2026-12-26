@@ -12,6 +12,8 @@ import idv.neo.communication.SshCapability
 import idv.neo.communication.SshConnectionConfig
 import idv.neo.communication.SshExit
 import idv.neo.communication.TransportState
+import idv.neo.communication.getOrThrow
+import idv.neo.communication.runSftpRoundTrip
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.security.KeyPairGenerator
@@ -1054,6 +1056,68 @@ class RusshSmokeTest {
             "RUSSH-SMOKE-HOSTKEYS-OK added=${added.map { it.algorithm }} " +
                 "removed=${learned.flatMap { it.second }.size}"
         )
+        transport.close()
+    }
+
+    /**
+     * 批五 SFTP 往返（smoke server in-memory FS）：上傳/下載/list/
+     * stat/rename/remove 等核心，斷言與 cbssh 共用 runSftpRoundTrip。
+     */
+    @Test
+    fun sftpRoundTrip() = runBlocking {
+        if (port == null) { println("RUSSH-SMOKE-SKIP: RUSSH_SMOKE_PORT not set"); return@runBlocking }
+        val transport = RusshTransport()
+        withTimeout(30_000) { transport.connect(
+            SshConnectionConfig(hostname = "127.0.0.1", port = port!!, username = "demo"),
+            object : SshCallbacks {
+                override suspend fun verifyHostKey(
+                    hostname: String, port: Int, key: HostKeyInfo,
+                ): Boolean = true
+
+                override suspend fun onPasswordNeeded(hostname: String, username: String): String =
+                    "smoke-pass"
+            },
+        ) }
+        withTimeout(60_000) {
+            runSftpRoundTrip(transport, "/sftp-russh-${System.nanoTime()}")
+        }
+        println("RUSSH-SMOKE-SFTP-OK")
+        transport.close()
+    }
+
+    /**
+     * 批五 SFTP 對真 OpenSSH sshd internal-sftp（CI Linux job 起
+     * sshd 並設 Subsystem sftp；env 同 hostkeys 那台）。russh-sftp
+     * client 對真 server 的協定相容證據，不只對自家 smoke FS。
+     */
+    @Test
+    fun sftpAgainstOpenSshd() = runBlocking {
+        val sshdPort = System.getenv("RUSSH_SMOKE_HOSTKEYS_PORT")?.toIntOrNull()
+        if (sshdPort == null) {
+            println("RUSSH-SMOKE-SFTP-SSHD-SKIP: sshd env not set")
+            return@runBlocking
+        }
+        val user = System.getenv("RUSSH_SMOKE_HOSTKEYS_USER") ?: "demo"
+        val password = System.getenv("RUSSH_SMOKE_HOSTKEYS_PASSWORD") ?: "smoke-pass"
+        val transport = RusshTransport()
+        withTimeout(30_000) { transport.connect(
+            SshConnectionConfig(hostname = "127.0.0.1", port = sshdPort, username = user),
+            object : SshCallbacks {
+                override suspend fun verifyHostKey(
+                    hostname: String, port: Int, key: HostKeyInfo,
+                ): Boolean = true
+
+                override suspend fun onPasswordNeeded(hostname: String, username: String): String =
+                    password
+            },
+        ) }
+        val probe = transport.openSftp().getOrThrow()
+        val home = probe.realpath(".").getOrThrow()
+        probe.close()
+        withTimeout(60_000) {
+            runSftpRoundTrip(transport, "$home/sftp-russh-sshd-${System.nanoTime()}")
+        }
+        println("RUSSH-SMOKE-SFTP-SSHD-OK")
         transport.close()
     }
 

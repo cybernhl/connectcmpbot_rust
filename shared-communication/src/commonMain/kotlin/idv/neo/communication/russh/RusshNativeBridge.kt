@@ -133,6 +133,21 @@ internal interface RusshNativeBridge {
      * （provider 槽同時清除）。重複呼叫取代 provider。
      */
     fun requestAgentForwarding(handle: Long, provider: RusshAgentCallbacks)
+
+    // ---- SFTP（批五）----
+    // 三入口 + binary codec（RusshSftpCodec）：openSftp 開 sftp
+    // subsystem channel 並完成 SFTP INIT 協商，阻塞到完成；
+    // 回傳 longArrayOf(sftpId, protocolVersion)。sftpRequest 阻塞
+    // 到 server 回覆，錯誤拋例外且訊息帶 SFTP_STATUS/PROTOCOL/IO
+    // 前綴（見 codec KDoc）。sftpClose 關 session 與 channel，
+    // 重複呼叫無害。呼叫端須在 IO dispatcher，不得在 Rust
+    // callback thread 上呼叫。
+
+    fun openSftp(handle: Long): LongArray
+
+    fun sftpRequest(sftpId: Long, request: ByteArray): ByteArray
+
+    fun sftpClose(sftpId: Long)
 }
 
 /** 額外 channel 的 Rust 同步回呼；onClosed 每 channel 只觸發一次。 */

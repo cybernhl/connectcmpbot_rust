@@ -226,6 +226,26 @@ int32_t cb_russh_request_agent_forwarding(int64_t handle,
                                           void *user,
                                           char *err_buf, int32_t err_cap);
 
+/*
+ * SFTP（批五）：三入口 + binary codec（Kotlin RusshSftpCodec，
+ * 18 op 編碼在 payload 內）。open_sftp 開 sftp subsystem channel
+ * 並完成 SFTP INIT 協商，成功回 sftp id（>0）且 *out_version 為
+ * 協商 protocol version，失敗回 -1 + err_buf。sftp_request 阻塞
+ * 到 server 回覆：成功回 0，*out/*out_len 為 Rust 配置的 response
+ * payload（呼叫端用 cb_russh_sftp_free_buffer 釋放，長度須原樣
+ * 傳回）；失敗回 -1，err_buf 前綴 "SFTP_STATUS\t<code>\t<msg>" /
+ * "SFTP_PROTOCOL\t<msg>" / "SFTP_IO\t<msg>" 供 Kotlin 分類成
+ * SftpResult。sftp_close 關 session 與 channel，重複呼叫無害。
+ */
+int64_t cb_russh_open_sftp(int64_t handle, int32_t *out_version,
+                           char *err_buf, int32_t err_cap);
+int32_t cb_russh_sftp_request(int64_t sftp_id, const uint8_t *request,
+                              int32_t request_len, uint8_t **out,
+                              int32_t *out_len, char *err_buf,
+                              int32_t err_cap);
+void cb_russh_sftp_free_buffer(uint8_t *ptr, int32_t len);
+void cb_russh_sftp_close(int64_t sftp_id);
+
 #ifdef __cplusplus
 }
 #endif

@@ -117,6 +117,11 @@ class FakeTransport(
         requireCapability(SshCapability.AGENT_FORWARDING)
     }
 
+    override suspend fun openSftp(): SftpResult<SftpClient> {
+        requireCapability(SshCapability.SFTP)
+        error("unreachable")
+    }
+
     companion object {
         const val DEFAULT_BANNER: String =
             "FakeTransport: connected to {user}@{host} (no network, echo only)\r\n"

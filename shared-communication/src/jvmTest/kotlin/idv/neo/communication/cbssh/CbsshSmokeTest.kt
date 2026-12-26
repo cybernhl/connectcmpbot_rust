@@ -14,6 +14,8 @@ import idv.neo.communication.SshExit
 import idv.neo.communication.SshProxy
 import idv.neo.communication.TransportState
 import idv.neo.communication.UnsupportedSshFeature
+import idv.neo.communication.getOrThrow
+import idv.neo.communication.runSftpRoundTrip
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.net.ServerSocket
@@ -395,6 +397,60 @@ class CbsshSmokeTest {
         }
         assertEquals(TransportState.Error, rejectTransport.state.value)
         println("CBSSH-SMOKE-UNSUPPORTED-OK")
+    }
+
+    /**
+     * 批五 SFTP 往返（smoke server in-memory FS）：sshlib openSftp
+     * 對映介面，斷言與 russh 共用 runSftpRoundTrip。
+     */
+    @Test
+    fun sftpRoundTrip() = runBlocking {
+        if (port == null) { println("CBSSH-SMOKE-SKIP"); return@runBlocking }
+        val transport = CbsshTransport()
+        connectPassword(transport)
+        withTimeout(60_000) {
+            runSftpRoundTrip(transport, "/sftp-cbssh-${System.nanoTime()}")
+        }
+        println("CBSSH-SMOKE-SFTP-OK")
+        transport.close()
+    }
+
+    /**
+     * 批五 SFTP 對真 OpenSSH sshd internal-sftp（CI Linux job，
+     * env 同 russh hostkeys 那台 sshd）。
+     */
+    @Test
+    fun sftpAgainstOpenSshd() = runBlocking {
+        val sshdPort = System.getenv("RUSSH_SMOKE_HOSTKEYS_PORT")?.toIntOrNull()
+        if (sshdPort == null) {
+            println("CBSSH-SMOKE-SFTP-SSHD-SKIP: sshd env not set")
+            return@runBlocking
+        }
+        val user = System.getenv("RUSSH_SMOKE_HOSTKEYS_USER") ?: "demo"
+        val password = System.getenv("RUSSH_SMOKE_HOSTKEYS_PASSWORD") ?: "smoke-pass"
+        val transport = CbsshTransport()
+        withTimeout(30_000) {
+            transport.connect(
+                SshConnectionConfig(hostname = "127.0.0.1", port = sshdPort, username = user),
+                object : SshCallbacks {
+                    override suspend fun verifyHostKey(
+                        hostname: String, port: Int, key: HostKeyInfo,
+                    ): Boolean = true
+
+                    override suspend fun onPasswordNeeded(
+                        hostname: String, username: String,
+                    ): String = password
+                },
+            )
+        }
+        val probe = transport.openSftp().getOrThrow()
+        val home = probe.realpath(".").getOrThrow()
+        probe.close()
+        withTimeout(60_000) {
+            runSftpRoundTrip(transport, "$home/sftp-cbssh-sshd-${System.nanoTime()}")
+        }
+        println("CBSSH-SMOKE-SFTP-SSHD-OK")
+        transport.close()
     }
 
     private fun sshString(bytes: ByteArray): ByteArray {

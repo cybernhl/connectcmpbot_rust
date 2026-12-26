@@ -17,6 +17,13 @@ import idv.neo.communication.SshEngine
 import idv.neo.communication.SshEngineCapabilities
 import idv.neo.communication.SshExit
 import idv.neo.communication.SshForwarding
+import idv.neo.communication.SftpAttributes
+import idv.neo.communication.SftpClient
+import idv.neo.communication.SftpDirectoryEntry
+import idv.neo.communication.SftpFileHandle
+import idv.neo.communication.SftpOpenFlag
+import idv.neo.communication.SftpResult
+import idv.neo.communication.SftpStatusCode
 import idv.neo.communication.SshProxy
 import idv.neo.communication.SshTransport
 import idv.neo.communication.TransportState
@@ -54,8 +61,10 @@ import kotlinx.coroutines.withContext
  * certificate（opt-in 廣告，CA 信任由 app 判斷）、hostkeys
  * extension 學習回報（prove 通過才報）、agent forwarding relay
  * （identities/sign only），外部 ssh-agent 認證 Desktop 限定
- * （Android/iOS 開啟明確拋 [UnsupportedSshFeature]）。
- * X11/SFTP 尚未暴露，呼叫時拋 [UnsupportedSshFeature]
+ * （Android/iOS 開啟明確拋 [UnsupportedSshFeature]），及批五
+ * SFTP：openSftp 經 russh-sftp RawSftpSession（選型見
+ * docs/SFTP.md），handle 制介面對齊 cbssh。
+ * X11 尚未暴露，呼叫時拋 [UnsupportedSshFeature]
  * （engine=RUSSH），不假裝成功。
  *
  * 私鑰不進 Rust：publickey/certificate 認證經
@@ -98,6 +107,7 @@ class RusshTransport(
     private val channelsMutex = kotlinx.coroutines.sync.Mutex()
     private val openChannels = mutableSetOf<RusshChannel>()
     private val openForwardings = mutableSetOf<RusshForwarding>()
+    private val openSftpClients = mutableSetOf<RusshSftpClient>()
 
     /** 短臨界區（只動集合）；Rust callback thread 也會呼叫，故不用 suspend lock。 */
     private fun <T> synchronizedChannels(block: () -> T): T {
@@ -262,6 +272,8 @@ class RusshTransport(
         forwardingsToClose.forEach { it.close() }
         val channelsToClose = synchronizedChannels { openChannels.toList().also { openChannels.clear() } }
         channelsToClose.forEach { it.close() }
+        val sftpToClose = synchronizedChannels { openSftpClients.toList().also { openSftpClients.clear() } }
+        sftpToClose.forEach { it.close() }
         val h = handle
         handle = -1L
         if (h >= 0) nativeBridge.close(h)
@@ -559,6 +571,229 @@ class RusshTransport(
         }
     }
 
+    // ---- SFTP（批五）：russh-sftp RawSftpSession，codec 見 RusshSftpCodec ----
+
+    override suspend fun openSftp(): SftpResult<SftpClient> {
+        requireCapability(SshCapability.SFTP)
+        val h = handle
+        check(h >= 0 && _state.value == TransportState.Connected) {
+            "russh openSftp before connect"
+        }
+        return try {
+            val result = withContext(russhIoDispatcher) { nativeBridge.openSftp(h) }
+            check(result.size == 2) { "russh openSftp result malformed" }
+            val client = RusshSftpClient(result[0], result[1].toInt())
+            synchronizedChannels { openSftpClients.add(client) }
+            SftpResult.Success(client)
+        } catch (e: Exception) {
+            sftpError(e)
+        }
+    }
+
+    /** ffi 例外訊息前綴 → [SftpResult] 三分類（見 RusshSftpCodec）。 */
+    private fun <T> sftpError(e: Exception): SftpResult<T> {
+        val message = e.message ?: e.toString()
+        return when {
+            message.startsWith("SFTP_STATUS\t") -> {
+                val parts = message.split('\t', limit = 3)
+                val code = parts.getOrNull(1)?.toIntOrNull() ?: SftpStatusCode.FAILURE.code
+                SftpResult.ServerError(
+                    SftpStatusCode.fromCode(code),
+                    parts.getOrNull(2) ?: message,
+                )
+            }
+            message.startsWith("SFTP_PROTOCOL\t") ->
+                SftpResult.ProtocolError(message.removePrefix("SFTP_PROTOCOL\t"))
+            message.startsWith("SFTP_IO\t") ->
+                SftpResult.IoError(Exception(message.removePrefix("SFTP_IO\t"), e))
+            else -> SftpResult.IoError(e)
+        }
+    }
+
+    private inner class RusshSftpClient(
+        private val sftpId: Long,
+        override val protocolVersion: Int,
+    ) : SftpClient {
+        @Volatile
+        private var closed = false
+
+        override val isOpen: Boolean get() = !closed
+
+        private suspend fun <T> request(
+            build: RusshSftpCodec.Writer.() -> Unit,
+            decode: (RusshSftpCodec.Reader) -> T,
+        ): SftpResult<T> {
+            if (closed) {
+                return SftpResult.IoError(
+                    IllegalStateException("russh SFTP client already closed"),
+                )
+            }
+            return try {
+                val payload = RusshSftpCodec.Writer().apply(build).build()
+                val response = withContext(russhIoDispatcher) {
+                    nativeBridge.sftpRequest(sftpId, payload)
+                }
+                SftpResult.Success(decode(RusshSftpCodec.Reader(response)))
+            } catch (e: Exception) {
+                sftpError(e)
+            }
+        }
+
+        override suspend fun open(
+            path: String,
+            flags: Set<SftpOpenFlag>,
+            attrs: SftpAttributes,
+        ): SftpResult<SftpFileHandle> = request(
+            {
+                u8(RusshSftpCodec.OP_OPEN).string(path)
+                    .u32(flags.fold(0) { acc, flag -> acc or flag.value })
+                    .attrs(attrs)
+            },
+            { SftpFileHandle(it.bytes()) },
+        )
+
+        override suspend fun close(handle: SftpFileHandle): SftpResult<Unit> =
+            request(
+                { u8(RusshSftpCodec.OP_CLOSE_HANDLE).bytes(handle.handle) },
+                { },
+            )
+
+        override suspend fun read(
+            handle: SftpFileHandle,
+            offset: Long,
+            length: Int,
+        ): SftpResult<ByteArray?> {
+            require(offset >= 0) { "SFTP read offset must be >= 0: $offset" }
+            require(length in 1..MAX_SFTP_IO_BYTES) {
+                "SFTP read length out of range: $length (max $MAX_SFTP_IO_BYTES)"
+            }
+            return request(
+                {
+                    u8(RusshSftpCodec.OP_READ).bytes(handle.handle)
+                        .i64(offset).u32(length)
+                },
+                { reader -> if (reader.u8() == 1) null else reader.bytes() },
+            )
+        }
+
+        override suspend fun write(
+            handle: SftpFileHandle,
+            offset: Long,
+            data: ByteArray,
+        ): SftpResult<Unit> {
+            require(offset >= 0) { "SFTP write offset must be >= 0: $offset" }
+            require(data.size <= MAX_SFTP_IO_BYTES) {
+                "SFTP write chunk too large: ${data.size} (max $MAX_SFTP_IO_BYTES, chunk it)"
+            }
+            return request(
+                {
+                    u8(RusshSftpCodec.OP_WRITE).bytes(handle.handle)
+                        .i64(offset).bytes(data)
+                },
+                { },
+            )
+        }
+
+        override suspend fun stat(path: String): SftpResult<SftpAttributes> =
+            request(
+                { u8(RusshSftpCodec.OP_STAT).string(path) },
+                { it.attrs() },
+            )
+
+        override suspend fun lstat(path: String): SftpResult<SftpAttributes> =
+            request(
+                { u8(RusshSftpCodec.OP_LSTAT).string(path) },
+                { it.attrs() },
+            )
+
+        override suspend fun fstat(
+            handle: SftpFileHandle,
+        ): SftpResult<SftpAttributes> = request(
+            { u8(RusshSftpCodec.OP_FSTAT).bytes(handle.handle) },
+            { it.attrs() },
+        )
+
+        override suspend fun setstat(
+            path: String,
+            attrs: SftpAttributes,
+        ): SftpResult<Unit> = request(
+            { u8(RusshSftpCodec.OP_SETSTAT).string(path).attrs(attrs) },
+            { },
+        )
+
+        override suspend fun fsetstat(
+            handle: SftpFileHandle,
+            attrs: SftpAttributes,
+        ): SftpResult<Unit> = request(
+            { u8(RusshSftpCodec.OP_FSETSTAT).bytes(handle.handle).attrs(attrs) },
+            { },
+        )
+
+        override suspend fun opendir(path: String): SftpResult<SftpFileHandle> =
+            request(
+                { u8(RusshSftpCodec.OP_OPENDIR).string(path) },
+                { SftpFileHandle(it.bytes()) },
+            )
+
+        override suspend fun readdir(
+            handle: SftpFileHandle,
+        ): SftpResult<List<SftpDirectoryEntry>?> = request(
+            { u8(RusshSftpCodec.OP_READDIR).bytes(handle.handle) },
+            { reader -> if (reader.u8() == 1) null else reader.entries() },
+        )
+
+        override suspend fun mkdir(
+            path: String,
+            attrs: SftpAttributes,
+        ): SftpResult<Unit> = request(
+            { u8(RusshSftpCodec.OP_MKDIR).string(path).attrs(attrs) },
+            { },
+        )
+
+        override suspend fun rmdir(path: String): SftpResult<Unit> =
+            request({ u8(RusshSftpCodec.OP_RMDIR).string(path) }, { })
+
+        override suspend fun remove(path: String): SftpResult<Unit> =
+            request({ u8(RusshSftpCodec.OP_REMOVE).string(path) }, { })
+
+        override suspend fun rename(
+            oldPath: String,
+            newPath: String,
+        ): SftpResult<Unit> = request(
+            { u8(RusshSftpCodec.OP_RENAME).string(oldPath).string(newPath) },
+            { },
+        )
+
+        override suspend fun realpath(path: String): SftpResult<String> =
+            request(
+                { u8(RusshSftpCodec.OP_REALPATH).string(path) },
+                { it.string() },
+            )
+
+        override suspend fun readlink(path: String): SftpResult<String> =
+            request(
+                { u8(RusshSftpCodec.OP_READLINK).string(path) },
+                { it.string() },
+            )
+
+        override suspend fun symlink(
+            targetPath: String,
+            linkPath: String,
+        ): SftpResult<Unit> = request(
+            // codec 欄位序 target,link（介面序）；Rust 側對映
+            // russh-sftp symlink(linkpath, targetpath)，勿在這裡交換。
+            { u8(RusshSftpCodec.OP_SYMLINK).string(targetPath).string(linkPath) },
+            { },
+        )
+
+        override fun close() {
+            if (closed) return
+            closed = true
+            synchronizedChannels { openSftpClients.remove(this) }
+            nativeBridge.sftpClose(sftpId)
+        }
+    }
+
     /** Rust 同步回呼 → suspend [SshCallbacks] 橋接（runBlocking 在 tokio thread 上）。 */
     private inner class BridgeCallbacks(
         private val callbacks: SshCallbacks,
@@ -713,6 +948,9 @@ class RusshTransport(
 
         /** Jump chain 上限（對齊 cbssh）。 */
         const val MAX_JUMP_HOSTS: Int = 32
+
+        /** 單次 SFTP read/write 上限（server packet 上限內的安全值）。 */
+        const val MAX_SFTP_IO_BYTES: Int = 256 * 1024
 
         init {
             check(CommunicationProtocol.SSH.defaultPort == 22)

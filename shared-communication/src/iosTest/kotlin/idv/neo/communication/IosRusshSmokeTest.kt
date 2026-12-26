@@ -405,6 +405,36 @@ class IosRusshSmokeTest {
         transport.close()
         println("IOS-RUSSH-BATCH4-OK")
     }
+
+    /** 批五 SFTP（iOS cinterop）：往返斷言與 JVM 共用 runSftpRoundTrip。 */
+    @Test
+    fun russhSftpRoundTrip() = runBlocking {
+        if (port == null) {
+            println("IOS-RUSSH-SFTP-SKIP: RUSSH_SMOKE_PORT not set")
+            return@runBlocking
+        }
+        assertTrue(SshCapability.SFTP in SshEngineCapabilities.RUSSH)
+        val transport = RusshTransport()
+        withTimeout(30_000) {
+            transport.connect(
+                SshConnectionConfig(hostname = "127.0.0.1", port = port!!, username = "demo"),
+                object : SshCallbacks {
+                    override suspend fun verifyHostKey(
+                        hostname: String, port: Int, key: HostKeyInfo,
+                    ): Boolean = true
+
+                    override suspend fun onPasswordNeeded(
+                        hostname: String, username: String,
+                    ): String = "smoke-pass"
+                },
+            )
+        }
+        withTimeout(60_000) {
+            runSftpRoundTrip(transport, "/sftp-ios-${kotlin.random.Random.nextInt(1_000_000_000)}")
+        }
+        println("IOS-RUSSH-SFTP-OK")
+        transport.close()
+    }
 }
 
 private fun sshStringIos(bytes: ByteArray): ByteArray {

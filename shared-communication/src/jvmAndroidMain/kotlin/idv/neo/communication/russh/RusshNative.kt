@@ -144,6 +144,15 @@ internal object RusshNative {
 
     // Agent forwarding（批四）：阻塞等 server reply，被拒 Rust throw。
     external fun requestAgentForwarding(handle: Long, provider: RusshAgentCallbacks)
+
+    // SFTP（批五）：openSftp 回 longArrayOf(sftpId, protocolVersion)；
+    // sftpRequest codec 見 RusshSftpCodec，錯誤 Rust throw 且訊息
+    // 帶 SFTP_STATUS/PROTOCOL/IO 前綴。
+    external fun openSftp(handle: Long): LongArray
+
+    external fun sftpRequest(sftpId: Long, request: ByteArray): ByteArray
+
+    external fun sftpClose(sftpId: Long)
 }
 
 /** JNI 版 [RusshNativeBridge]。 */
@@ -264,6 +273,18 @@ internal class JniRusshNativeBridge : RusshNativeBridge {
         RusshNative.ensureLoaded()
         RusshNative.requestAgentForwarding(handle, provider)
     }
+
+    override fun openSftp(handle: Long): LongArray {
+        RusshNative.ensureLoaded()
+        return RusshNative.openSftp(handle)
+    }
+
+    override fun sftpRequest(sftpId: Long, request: ByteArray): ByteArray {
+        RusshNative.ensureLoaded()
+        return RusshNative.sftpRequest(sftpId, request)
+    }
+
+    override fun sftpClose(sftpId: Long) = RusshNative.sftpClose(sftpId)
 }
 
 internal actual fun createRusshNativeBridge(): RusshNativeBridge = JniRusshNativeBridge()

@@ -19,6 +19,13 @@ import idv.neo.communication.SshEngine
 import idv.neo.communication.SshEngineCapabilities
 import idv.neo.communication.SshExit
 import idv.neo.communication.SshForwarding
+import idv.neo.communication.SftpAttributes
+import idv.neo.communication.SftpClient
+import idv.neo.communication.SftpDirectoryEntry
+import idv.neo.communication.SftpFileHandle
+import idv.neo.communication.SftpOpenFlag
+import idv.neo.communication.SftpResult
+import idv.neo.communication.SftpStatusCode
 import idv.neo.communication.SshProxy
 import idv.neo.communication.SshTransport
 import idv.neo.communication.TransportState
@@ -58,6 +65,11 @@ import org.connectbot.sshlib.SshClient
 import org.connectbot.sshlib.SshClientConfig
 import org.connectbot.sshlib.SshCryptoPolicy
 import org.connectbot.sshlib.SshSession
+import org.connectbot.sshlib.SftpAttributes as CbSftpAttributes
+import org.connectbot.sshlib.SftpClient as CbSftpClient
+import org.connectbot.sshlib.SftpFileHandle as CbSftpFileHandle
+import org.connectbot.sshlib.SftpOpenFlag as CbSftpOpenFlag
+import org.connectbot.sshlib.SftpResult as CbSftpResult
 import org.connectbot.sshlib.CryptoPolicyPreset as CbCryptoPolicyPreset
 import org.connectbot.sshlib.transport.IpVersion as CbIpVersion
 import org.connectbot.sshlib.transport.TransportFactory
@@ -85,9 +97,8 @@ class CbsshException(message: String, cause: Throwable? = null) : Exception(mess
  * 未接通、呼叫明確拋 [UnsupportedSshFeature]（engine=CBSSH）：
  * X11（sshlib 無 API）、channel signal（sshlib 無 send-signal）、
  * proxy SOCKS/HTTP 連線（sshlib 無內建握手）、外部 ssh-agent 認證、
- * PIV、GSSAPI、unix socket forwarding。SFTP sshlib 本體有
- * （SshClient.openSftp）但 [SshTransport] 介面尚無 SFTP 形狀，
- * 故不標 capability，待介面擴充。
+ * PIV、GSSAPI、unix socket forwarding。SFTP 批五（0.A.C）接
+ * sshlib SshClient.openSftp，形狀即介面形狀的來源（見 Sftp.kt）。
  *
  * 細節與限制：
  * - cert host key 預設不廣告（比照 ConnectBot app，避免只 pin
@@ -499,6 +510,12 @@ class CbsshTransport(
         finalClient().enableAgentForwarding(AgentBridge(provider))
     }
 
+    override suspend fun openSftp(): SftpResult<SftpClient> {
+        requireCapability(SshCapability.SFTP)
+        // 未連線時 finalClient() 拋 IllegalStateException，不假裝。
+        return finalClient().openSftp().mapSftp { CbsshSftpClient(it) }
+    }
+
     private data class Hop(val hostname: String, val port: Int, val username: String)
 
     /** sshlib HostKeyVerifier → [SshCallbacks]（含 hostkeys 更新學習）。 */
@@ -759,4 +776,154 @@ private fun parseBlobAlgorithm(blob: ByteArray): String? {
         (blob[3].toInt() and 0xff)
     if (length <= 0 || length > blob.size - 4) return null
     return blob.decodeToString(4, 4 + length)
+}
+
+/** sshlib SftpResult → 介面 [SftpResult]（status code 值同表，直接對映）。 */
+private fun <T, R> CbSftpResult<T>.mapSftp(transform: (T) -> R): SftpResult<R> =
+    when (this) {
+        is CbSftpResult.Success -> SftpResult.Success(transform(value))
+        is CbSftpResult.ServerError -> SftpResult.ServerError(
+            SftpStatusCode.fromCode(statusCode.code), message,
+        )
+        is CbSftpResult.ProtocolError -> SftpResult.ProtocolError(message)
+        is CbSftpResult.IoError -> SftpResult.IoError(cause)
+    }
+
+private fun SftpAttributes.toCb(): CbSftpAttributes =
+    CbSftpAttributes(size, uid, gid, permissions, atime, mtime)
+
+private fun CbSftpAttributes.toSftp(): SftpAttributes =
+    SftpAttributes(size, uid, gid, permissions, atime, mtime)
+
+/**
+ * sshlib SftpClient → 介面 [SftpClient]（批五）。handle bytes 原樣
+ * 保管在介面 handle 內，呼叫時重建 sshlib handle（其 constructor
+ * internal，經反射不可行——改以 identity map 對回 sshlib handle 物件；
+ * map 以介面 handle 為 key，close 時移除）。
+ */
+private class CbsshSftpClient(
+    private val client: CbSftpClient,
+) : SftpClient {
+    override val protocolVersion: Int get() = client.protocolVersion
+    override val isOpen: Boolean get() = client.isOpen
+
+    private val handles =
+        java.util.Collections.synchronizedMap(HashMap<SftpFileHandle, CbSftpFileHandle>())
+
+    private fun wrap(handle: CbSftpFileHandle): SftpFileHandle {
+        // sshlib handle 內容不可讀，以隨機 token 當介面 handle 內容，
+        // 真 handle 只存在 map 裡（不外洩 server handle bytes）。
+        val token = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
+        val wrapped = SftpFileHandle(token)
+        handles[wrapped] = handle
+        return wrapped
+    }
+
+    private fun unwrap(handle: SftpFileHandle): CbSftpFileHandle? = handles[handle]
+
+    private fun <T> unknownHandle(): SftpResult<T> = SftpResult.IoError(
+        IllegalStateException("cbssh SFTP handle not issued by this client (closed?)"),
+    )
+
+    override suspend fun open(
+        path: String,
+        flags: Set<SftpOpenFlag>,
+        attrs: SftpAttributes,
+    ): SftpResult<SftpFileHandle> =
+        client.open(
+            path,
+            flags.map { CbSftpOpenFlag.valueOf(it.name) }.toSet(),
+            attrs.toCb(),
+        ).mapSftp { wrap(it) }
+
+    override suspend fun close(handle: SftpFileHandle): SftpResult<Unit> {
+        val cbHandle = handles.remove(handle) ?: return unknownHandle()
+        return client.close(cbHandle).mapSftp { }
+    }
+
+    override suspend fun read(
+        handle: SftpFileHandle,
+        offset: Long,
+        length: Int,
+    ): SftpResult<ByteArray?> {
+        val cbHandle = unwrap(handle) ?: return unknownHandle()
+        return client.read(cbHandle, offset, length).mapSftp { it }
+    }
+
+    override suspend fun write(
+        handle: SftpFileHandle,
+        offset: Long,
+        data: ByteArray,
+    ): SftpResult<Unit> {
+        val cbHandle = unwrap(handle) ?: return unknownHandle()
+        return client.write(cbHandle, offset, data).mapSftp { }
+    }
+
+    override suspend fun stat(path: String): SftpResult<SftpAttributes> =
+        client.stat(path).mapSftp { it.toSftp() }
+
+    override suspend fun lstat(path: String): SftpResult<SftpAttributes> =
+        client.lstat(path).mapSftp { it.toSftp() }
+
+    override suspend fun fstat(handle: SftpFileHandle): SftpResult<SftpAttributes> {
+        val cbHandle = unwrap(handle) ?: return unknownHandle()
+        return client.fstat(cbHandle).mapSftp { it.toSftp() }
+    }
+
+    override suspend fun setstat(
+        path: String,
+        attrs: SftpAttributes,
+    ): SftpResult<Unit> = client.setstat(path, attrs.toCb()).mapSftp { }
+
+    override suspend fun fsetstat(
+        handle: SftpFileHandle,
+        attrs: SftpAttributes,
+    ): SftpResult<Unit> {
+        val cbHandle = unwrap(handle) ?: return unknownHandle()
+        return client.fsetstat(cbHandle, attrs.toCb()).mapSftp { }
+    }
+
+    override suspend fun opendir(path: String): SftpResult<SftpFileHandle> =
+        client.opendir(path).mapSftp { wrap(it) }
+
+    override suspend fun readdir(
+        handle: SftpFileHandle,
+    ): SftpResult<List<SftpDirectoryEntry>?> {
+        val cbHandle = unwrap(handle) ?: return unknownHandle()
+        return client.readdir(cbHandle).mapSftp { entries ->
+            entries?.map { SftpDirectoryEntry(it.filename, it.longname, it.attrs.toSftp()) }
+        }
+    }
+
+    override suspend fun mkdir(
+        path: String,
+        attrs: SftpAttributes,
+    ): SftpResult<Unit> = client.mkdir(path, attrs.toCb()).mapSftp { }
+
+    override suspend fun rmdir(path: String): SftpResult<Unit> =
+        client.rmdir(path).mapSftp { }
+
+    override suspend fun remove(path: String): SftpResult<Unit> =
+        client.remove(path).mapSftp { }
+
+    override suspend fun rename(
+        oldPath: String,
+        newPath: String,
+    ): SftpResult<Unit> = client.rename(oldPath, newPath).mapSftp { }
+
+    override suspend fun realpath(path: String): SftpResult<String> =
+        client.realpath(path).mapSftp { it }
+
+    override suspend fun readlink(path: String): SftpResult<String> =
+        client.readlink(path).mapSftp { it }
+
+    override suspend fun symlink(
+        targetPath: String,
+        linkPath: String,
+    ): SftpResult<Unit> = client.symlink(targetPath, linkPath).mapSftp { }
+
+    override fun close() {
+        handles.clear()
+        client.close()
+    }
 }

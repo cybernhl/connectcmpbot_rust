@@ -9,6 +9,8 @@ import idv.neo.communication.SshConnectionConfig
 import idv.neo.communication.SshConnectionInfo
 import idv.neo.communication.SshEngine
 import idv.neo.communication.SshExit
+import idv.neo.communication.SftpClient
+import idv.neo.communication.SftpResult
 import idv.neo.communication.SshForwarding
 import idv.neo.communication.SshPlatform
 import idv.neo.communication.SshTransport
@@ -100,4 +102,7 @@ class CbsshUnsupportedTransport : SshTransport {
     override suspend fun requestAgentForwarding(provider: SshAgentProvider) {
         unsupported(SshCapability.AGENT_FORWARDING)
     }
+
+    override suspend fun openSftp(): SftpResult<SftpClient> =
+        unsupported(SshCapability.SFTP)
 }

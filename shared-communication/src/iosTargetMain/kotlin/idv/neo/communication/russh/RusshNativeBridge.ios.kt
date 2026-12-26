@@ -22,10 +22,16 @@ import idv.neo.communication.russh.cinterop.cb_russh_forward_dynamic
 import idv.neo.communication.russh.cinterop.cb_russh_forward_local
 import idv.neo.communication.russh.cinterop.cb_russh_forward_remote
 import idv.neo.communication.russh.cinterop.cb_russh_open_channel
+import idv.neo.communication.russh.cinterop.cb_russh_open_sftp
+import idv.neo.communication.russh.cinterop.cb_russh_sftp_close
+import idv.neo.communication.russh.cinterop.cb_russh_sftp_free_buffer
+import idv.neo.communication.russh.cinterop.cb_russh_sftp_request
 import idv.neo.communication.russh.cinterop.cb_russh_request_agent_forwarding
 import idv.neo.communication.russh.cinterop.cb_russh_resize
 import idv.neo.communication.russh.cinterop.cb_russh_write
 import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.CPointerVar
+import kotlinx.cinterop.UByteVar
 import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.value
 import kotlinx.cinterop.COpaquePointer
@@ -466,6 +472,60 @@ internal class CinteropRusshNativeBridge : RusshNativeBridge {
                 throw IllegalStateException(message)
             }
         }
+    }
+
+    // ---- SFTP（批五）：三入口 + codec，response buffer Rust 配置 ----
+
+    override fun openSftp(handle: Long): LongArray = memScoped {
+        val outVersion = alloc<IntVar>()
+        val errBuf = allocArray<ByteVar>(ERR_BUF_SIZE)
+        errBuf[0] = 0.toByte()
+        val sftpId = cb_russh_open_sftp(handle, outVersion.ptr, errBuf, ERR_BUF_SIZE)
+        if (sftpId < 0) {
+            val message = errBuf.toKString().ifEmpty { "russh openSftp failed" }
+            throw IllegalStateException(message)
+        }
+        longArrayOf(sftpId, outVersion.value.toLong())
+    }
+
+    override fun sftpRequest(sftpId: Long, request: ByteArray): ByteArray = memScoped {
+        val outPtr = alloc<CPointerVar<UByteVar>>()
+        val outLen = alloc<IntVar>()
+        val errBuf = allocArray<ByteVar>(ERR_BUF_SIZE)
+        errBuf[0] = 0.toByte()
+        val rc = if (request.isEmpty()) {
+            cb_russh_sftp_request(
+                sftpId, null, 0, outPtr.ptr, outLen.ptr, errBuf, ERR_BUF_SIZE,
+            )
+        } else {
+            request.usePinned { pinned ->
+                cb_russh_sftp_request(
+                    sftpId,
+                    pinned.addressOf(0).reinterpret(),
+                    request.size,
+                    outPtr.ptr,
+                    outLen.ptr,
+                    errBuf,
+                    ERR_BUF_SIZE,
+                )
+            }
+        }
+        if (rc != 0) {
+            val message = errBuf.toKString().ifEmpty { "russh SFTP request failed" }
+            throw IllegalStateException(message)
+        }
+        val ptr = outPtr.value
+        val length = outLen.value
+        try {
+            if (ptr == null || length <= 0) ByteArray(0)
+            else ptr.reinterpret<ByteVar>().readBytes(length)
+        } finally {
+            if (ptr != null) cb_russh_sftp_free_buffer(ptr, length)
+        }
+    }
+
+    override fun sftpClose(sftpId: Long) {
+        cb_russh_sftp_close(sftpId)
     }
 
     private companion object {

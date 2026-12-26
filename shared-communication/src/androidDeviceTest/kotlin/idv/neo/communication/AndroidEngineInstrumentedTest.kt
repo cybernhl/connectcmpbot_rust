@@ -108,6 +108,49 @@ class AndroidEngineInstrumentedTest {
         println("ANDROID-RUSSH-CHANNEL-OK")
         transport.close()
     }
+
+    /** 批五 SFTP（Android JNI russh + cbssh sshlib 兩引擎往返）。 */
+    @Test
+    fun sftpRoundTripOnAndroid() = runBlocking {
+        for ((name, transport) in listOf(
+            "russh" to RusshTransport(),
+            "cbssh" to CbsshTransport(),
+        )) {
+            assertTrue(SshCapability.SFTP in transport.capabilities)
+            withTimeout(60_000) {
+                transport.connect(
+                    SshConnectionConfig(hostname = "10.0.2.2", port = 2222, username = "demo"),
+                    passwordCallbacks(),
+                )
+            }
+            val dir = "/sftp-android-$name-${System.nanoTime()}"
+            val sftp = transport.openSftp().getOrThrow()
+            assertEquals(3, sftp.protocolVersion)
+            sftp.mkdir(dir).getOrThrow()
+            val payload = "android-sftp-$name".encodeToByteArray()
+            val writeHandle = sftp.open(
+                "$dir/a.txt",
+                setOf(SftpOpenFlag.WRITE, SftpOpenFlag.CREATE, SftpOpenFlag.TRUNCATE),
+            ).getOrThrow()
+            sftp.write(writeHandle, 0, payload).getOrThrow()
+            sftp.close(writeHandle).getOrThrow()
+            assertEquals(payload.size.toLong(), sftp.stat("$dir/a.txt").getOrThrow().size)
+            assertTrue(
+                sftp.listdir(dir).getOrThrow().any { it.filename == "a.txt" },
+            )
+            val readHandle = sftp.open("$dir/a.txt", setOf(SftpOpenFlag.READ)).getOrThrow()
+            val downloaded = sftp.read(readHandle, 0, 4096).getOrThrow()
+            assertTrue(downloaded!!.contentEquals(payload))
+            sftp.close(readHandle).getOrThrow()
+            sftp.rename("$dir/a.txt", "$dir/b.txt").getOrThrow()
+            sftp.remove("$dir/b.txt").getOrThrow()
+            sftp.rmdir(dir).getOrThrow()
+            sftp.close()
+            println("ANDROID-SFTP-${name.uppercase()}-OK")
+            transport.close()
+        }
+    }
+
     /**
      * 批四（Android JNI）：cert server 在 host 2224（cert-only 認證），
      * emulator 以 10.0.2.2 連。certificate 認證（嵌入 test-only

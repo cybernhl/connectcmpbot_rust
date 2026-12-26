@@ -22,9 +22,12 @@ object SshEngineCapabilities {
      * 廣告，CA 信任由 app 在 verifyHostKey 判斷）、hostkeys
      * extension 學習（prove 驗證通過才回報 onHostKeysUpdated）、
      * agent forwarding relay（identities/sign only，add/remove/
-     * lock/extension 回 agent failure）。
+     * lock/extension 回 agent failure）；加批五 SFTP（0.A.C）：
+     * openSftp handle 制介面（russh-sftp RawSftpSession，見
+     * docs/SFTP.md 選型），list/stat/read/write/mkdir/remove/
+     * rename 等核心全接，錯誤以 SftpResult 結構化回報。
      *
-     * 這是三平台共通集（22 項）。外部 ssh-agent 認證只有 Desktop
+     * 這是三平台共通集（23 項）。外部 ssh-agent 認證只有 Desktop
      * 有 agent 可連，另見 [RUSSH_DESKTOP]；Android/iOS 開啟
      * externalAgent 明確拋 UnsupportedSshFeature，不假裝支援。
      */
@@ -51,10 +54,11 @@ object SshEngineCapabilities {
         SshCapability.HOSTKEY_CERTIFICATE,
         SshCapability.HOSTKEY_UPDATE_LEARNING,
         SshCapability.AGENT_FORWARDING,
+        SshCapability.SFTP,
     )
 
     /**
-     * russh Desktop 集（23 項）：共通集 + 外部 ssh-agent 認證
+     * russh Desktop 集（24 項）：共通集 + 外部 ssh-agent 認證
      * （unix UDS/SSH_AUTH_SOCK、Windows named pipe/Pageant）。
      */
     val RUSSH_DESKTOP: Set<SshCapability> = RUSSH + SshCapability.AUTH_EXTERNAL_AGENT
@@ -62,8 +66,8 @@ object SshEngineCapabilities {
     /**
      * cbssh（ConnectBot sshlib 0.6.15，純 JVM jar，Android/Desktop 共用）。
      * 只標真接通的：X11 / channel signal（sshlib 無 API）、proxy 連線、
-     * 外部 ssh-agent 認證、PIV、GSSAPI、unix socket forwarding 未接；
-     * SFTP sshlib 有但介面尚無形狀，不標。cert host key 需 opt-in
+     * 外部 ssh-agent 認證、PIV、GSSAPI、unix socket forwarding 未接。
+     * SFTP 批五（0.A.C）接 sshlib openSftp（23 項）。cert host key 需 opt-in
      * （options["cbssh.hostKeyCertificates"]="true"），agent forwarding
      * 對 requestAgentForwarding 後開啟的 channel 生效。
      */
@@ -90,6 +94,7 @@ object SshEngineCapabilities {
         SshCapability.KEEPALIVE_CONFIG,
         SshCapability.REKEY_CONFIG,
         SshCapability.MULTI_CHANNEL,
+        SshCapability.SFTP,
     )
 
     val FAKE: Set<SshCapability> = emptySet()

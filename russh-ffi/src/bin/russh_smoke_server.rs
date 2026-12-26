@@ -34,9 +34,10 @@ use russh::server::{Auth, ChannelOpenHandle, Msg, Response, Server as _, Session
 use russh::{Channel, ChannelId, Pty};
 use tokio::net::{TcpListener, TcpStream};
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 struct SmokeServer {
     forwards: Arc<std::sync::Mutex<HashMap<u32, tokio::task::JoinHandle<()>>>>,
+    fs: Arc<std::sync::Mutex<SmokeFs>>,
     /// Certificate mode: only certificate auth for user "demo".
     cert_mode: bool,
     /// Trusted user-cert CA fingerprint (SHA256:...), cert mode only.
@@ -45,6 +46,7 @@ struct SmokeServer {
 
 struct SmokeHandler {
     forwards: Arc<std::sync::Mutex<HashMap<u32, tokio::task::JoinHandle<()>>>>,
+    fs: Arc<std::sync::Mutex<SmokeFs>>,
     cert_mode: bool,
     trusted_ca_fingerprint: Option<String>,
     // russh server 對每個 channel 同時送 ChannelMsg::Data 與呼叫
@@ -52,6 +54,11 @@ struct SmokeHandler {
     // direct-tcpip（jump/forwarding）的串流。
     session_channels: HashSet<ChannelId>,
     envs: HashMap<ChannelId, Vec<(String, String)>>,
+    /// Parked session channels so subsystem "sftp" can take the
+    /// Channel object and hand it to russh-sftp server::run.
+    channels: HashMap<ChannelId, Channel<Msg>>,
+    /// Channels handed to SFTP: data() must not echo their bytes.
+    sftp_channels: HashSet<ChannelId>,
 }
 
 impl russh::server::Server for SmokeServer {
@@ -59,10 +66,13 @@ impl russh::server::Server for SmokeServer {
     fn new_client(&mut self, _peer: Option<std::net::SocketAddr>) -> SmokeHandler {
         SmokeHandler {
             forwards: self.forwards.clone(),
+            fs: self.fs.clone(),
             cert_mode: self.cert_mode,
             trusted_ca_fingerprint: self.trusted_ca_fingerprint.clone(),
             session_channels: HashSet::new(),
             envs: HashMap::new(),
+            channels: HashMap::new(),
+            sftp_channels: HashSet::new(),
         }
     }
     fn handle_session_error(&mut self, error: <Self::Handler as russh::server::Handler>::Error) {
@@ -164,6 +174,7 @@ impl russh::server::Handler for SmokeHandler {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.session_channels.insert(channel.id());
+        self.channels.insert(channel.id(), channel);
         reply.accept().await;
         Ok(())
     }
@@ -305,6 +316,22 @@ impl russh::server::Handler for SmokeHandler {
         if name == "smoke-sub" {
             let _ = session.channel_success(channel);
             session.data(channel, "SMOKE-SUBSYSTEM\r\n".as_bytes().to_vec())?;
+        } else if name == "sftp" {
+            match self.channels.remove(&channel) {
+                Some(sftp_channel) => {
+                    self.sftp_channels.insert(channel);
+                    let _ = session.channel_success(channel);
+                    let handler = SmokeSftpHandler {
+                        fs: self.fs.clone(),
+                        handles: HashMap::new(),
+                        next_handle: 0,
+                    };
+                    russh_sftp::server::run(sftp_channel.into_stream(), handler).await;
+                }
+                None => {
+                    let _ = session.channel_failure(channel);
+                }
+            }
         } else {
             let _ = session.channel_failure(channel);
         }
@@ -391,7 +418,9 @@ impl russh::server::Handler for SmokeHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if !self.session_channels.contains(&channel) {
+        if !self.session_channels.contains(&channel)
+            || self.sftp_channels.contains(&channel)
+        {
             return Ok(());
         }
         let mut out = b"SMOKE-ECHO:".to_vec();
@@ -643,7 +672,12 @@ async fn main() {
     let mut config = russh::server::Config::default();
     config.auth_rejection_time = std::time::Duration::from_millis(100);
     config.auth_rejection_time_initial = Some(std::time::Duration::from_millis(0));
-    let mut server = SmokeServer::default();
+    let mut server = SmokeServer {
+        forwards: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        fs: Arc::new(std::sync::Mutex::new(SmokeFs::new())),
+        cert_mode: false,
+        trusted_ca_fingerprint: None,
+    };
     match &cert_dir {
         Some(dir) => {
             let material = build_cert_material();
@@ -673,4 +707,562 @@ async fn main() {
         .run_on_socket(Arc::new(config), &socket)
         .await
         .expect("server run");
+}
+
+// ---------------------------------------------------------------------------
+// SFTP subsystem (批五): in-memory filesystem behind russh-sftp server
+// Handler, so every platform smoke (JVM/Windows/macOS/Android/iOS)
+// runs the same upload/download/list/stat/rename/remove round trip
+// against the smoke server. The Linux CI job additionally runs both
+// engines against a real OpenSSH sshd internal-sftp, so protocol
+// bugs shared by russh-sftp client+server cannot hide here.
+// The filesystem is shared across connections of one server process;
+// tests use per-engine unique directories to avoid collisions.
+// ---------------------------------------------------------------------------
+
+use russh_sftp::protocol::{
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, Status,
+    StatusCode, Version,
+};
+
+#[derive(Clone)]
+enum SmokeNode {
+    File { data: Vec<u8>, attrs: FileAttributes },
+    Dir { attrs: FileAttributes },
+    Symlink { target: String, attrs: FileAttributes },
+}
+
+impl SmokeNode {
+    fn attrs(&self) -> FileAttributes {
+        let mut attrs = match self {
+            SmokeNode::File { data, attrs } => {
+                let mut attrs = attrs.clone();
+                attrs.size = Some(data.len() as u64);
+                attrs
+            }
+            SmokeNode::Dir { attrs } => attrs.clone(),
+            SmokeNode::Symlink { target, attrs } => {
+                let mut attrs = attrs.clone();
+                attrs.size = Some(target.len() as u64);
+                attrs
+            }
+        };
+        attrs.uid = Some(1000);
+        attrs.gid = Some(1000);
+        attrs.atime = attrs.atime.or(Some(1_700_000_000));
+        attrs.mtime = attrs.mtime.or(Some(1_700_000_000));
+        attrs
+    }
+
+    fn attrs_mut(&mut self) -> &mut FileAttributes {
+        match self {
+            SmokeNode::File { attrs, .. } => attrs,
+            SmokeNode::Dir { attrs } => attrs,
+            SmokeNode::Symlink { attrs, .. } => attrs,
+        }
+    }
+}
+
+fn smoke_attrs(permissions: u32) -> FileAttributes {
+    FileAttributes {
+        permissions: Some(permissions),
+        ..Default::default()
+    }
+}
+
+struct SmokeFs {
+    nodes: HashMap<String, SmokeNode>,
+}
+
+impl SmokeFs {
+    fn new() -> Self {
+        let mut nodes = HashMap::new();
+        nodes.insert("/".to_string(), SmokeNode::Dir { attrs: smoke_attrs(0o040755) });
+        Self { nodes }
+    }
+
+    /// Normalize to an absolute path (relative = under "/"), resolving
+    /// "." and ".." lexically (symlinks resolved separately).
+    fn normalize(path: &str) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        for part in path.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                other => parts.push(other),
+            }
+        }
+        format!("/{}", parts.join("/"))
+    }
+
+    fn parent(path: &str) -> String {
+        match path.rfind('/') {
+            Some(0) | None => "/".to_string(),
+            Some(index) => path[..index].to_string(),
+        }
+    }
+
+    /// Resolve symlinks (final component too when `follow_final`),
+    /// bounded to avoid link loops.
+    fn resolve(&self, path: &str, follow_final: bool) -> Result<String, StatusCode> {
+        let mut current = Self::normalize(path);
+        for _ in 0..16 {
+            // Resolve the longest existing symlink prefix.
+            let mut prefix = String::new();
+            let mut resolved: Option<String> = None;
+            let components: Vec<&str> =
+                current.split('/').filter(|part| !part.is_empty()).collect();
+            for (index, component) in components.iter().enumerate() {
+                prefix.push('/');
+                prefix.push_str(component);
+                let is_final = index == components.len() - 1;
+                if is_final && !follow_final {
+                    break;
+                }
+                if let Some(SmokeNode::Symlink { target, .. }) = self.nodes.get(&prefix) {
+                    let rest = components[index + 1..].join("/");
+                    let base = if target.starts_with('/') {
+                        target.clone()
+                    } else {
+                        format!("{}/{}", Self::parent(&prefix), target)
+                    };
+                    resolved = Some(Self::normalize(&format!("{base}/{rest}")));
+                    break;
+                }
+            }
+            match resolved {
+                Some(next) => current = next,
+                None => return Ok(current),
+            }
+        }
+        Err(StatusCode::Failure)
+    }
+
+    fn get(&self, path: &str, follow_final: bool) -> Result<(&String, &SmokeNode), StatusCode> {
+        // Leak-free lookup: resolve returns an owned path; find its key.
+        let resolved = self.resolve(path, follow_final)?;
+        self.nodes
+            .get_key_value(&resolved)
+            .ok_or(StatusCode::NoSuchFile)
+    }
+
+    fn require_parent_dir(&self, path: &str) -> Result<(), StatusCode> {
+        let parent = Self::parent(path);
+        match self.get(&parent, true) {
+            Ok((_, SmokeNode::Dir { .. })) => Ok(()),
+            Ok(_) => Err(StatusCode::Failure),
+            Err(code) => Err(code),
+        }
+    }
+
+    fn apply_attrs(node: &mut SmokeNode, attrs: &FileAttributes) {
+        if let Some(size) = attrs.size {
+            if let SmokeNode::File { data, .. } = node {
+                data.resize(size as usize, 0);
+            }
+        }
+        let target = node.attrs_mut();
+        if attrs.uid.is_some() {
+            target.uid = attrs.uid;
+        }
+        if attrs.gid.is_some() {
+            target.gid = attrs.gid;
+        }
+        if let Some(permissions) = attrs.permissions {
+            // Clients often send only permission bits (no file type);
+            // keep the existing type bits in that case.
+            target.permissions = Some(if permissions & 0xF000 == 0 {
+                (target.permissions.unwrap_or(0) & 0xF000) | (permissions & 0x0FFF)
+            } else {
+                permissions
+            });
+        }
+        if attrs.atime.is_some() {
+            target.atime = attrs.atime;
+        }
+        if attrs.mtime.is_some() {
+            target.mtime = attrs.mtime;
+        }
+    }
+}
+
+enum SmokeHandle {
+    File(String),
+    Dir { path: String, done: bool },
+}
+
+struct SmokeSftpHandler {
+    fs: Arc<std::sync::Mutex<SmokeFs>>,
+    handles: HashMap<String, SmokeHandle>,
+    next_handle: u64,
+}
+
+impl SmokeSftpHandler {
+    fn new_handle(&mut self, handle: SmokeHandle) -> SftpHandle {
+        self.next_handle += 1;
+        let id = format!("smoke-handle-{}", self.next_handle);
+        self.handles.insert(id.clone(), handle);
+        SftpHandle::from(id)
+    }
+
+    fn handle_path(&self, handle: &SftpHandle) -> Result<String, StatusCode> {
+        match self.handles.get(&String::from_utf8_lossy(handle.as_bytes()).into_owned()) {
+            Some(SmokeHandle::File(path)) => Ok(path.clone()),
+            Some(SmokeHandle::Dir { path, .. }) => Ok(path.clone()),
+            None => Err(StatusCode::Failure),
+        }
+    }
+}
+
+fn smoke_status(id: u32) -> Status {
+    Status {
+        id,
+        status_code: StatusCode::Ok,
+        error_message: "Ok".to_string(),
+        language_tag: "en-US".to_string(),
+    }
+}
+
+impl russh_sftp::server::Handler for SmokeSftpHandler {
+    type Error = StatusCode;
+
+    fn unimplemented(&self) -> Self::Error {
+        StatusCode::OpUnsupported
+    }
+
+    async fn init(
+        &mut self,
+        _version: u32,
+        _extensions: HashMap<String, String>,
+    ) -> Result<Version, Self::Error> {
+        Ok(Version::new())
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        filename: String,
+        pflags: OpenFlags,
+        attrs: FileAttributes,
+    ) -> Result<Handle, Self::Error> {
+        let path = {
+            let mut fs = self.fs.lock().unwrap();
+            let normalized = SmokeFs::normalize(&filename);
+            let resolved = fs.resolve(&normalized, true)?;
+            match fs.nodes.get_mut(&resolved) {
+                Some(SmokeNode::Dir { .. }) => return Err(StatusCode::Failure),
+                Some(SmokeNode::File { data, .. }) => {
+                    if pflags.contains(OpenFlags::CREATE | OpenFlags::EXCLUDE) {
+                        return Err(StatusCode::Failure);
+                    }
+                    if pflags.contains(OpenFlags::TRUNCATE) {
+                        data.clear();
+                    }
+                }
+                Some(SmokeNode::Symlink { .. }) => return Err(StatusCode::Failure),
+                None => {
+                    if !pflags.contains(OpenFlags::CREATE) {
+                        return Err(StatusCode::NoSuchFile);
+                    }
+                    fs.require_parent_dir(&resolved)?;
+                    let mut file_attrs = smoke_attrs(0o100644);
+                    if let Some(permissions) = attrs.permissions {
+                        file_attrs.permissions =
+                            Some(0o100000 | (permissions & 0x0FFF));
+                    }
+                    fs.nodes.insert(
+                        resolved.clone(),
+                        SmokeNode::File { data: Vec::new(), attrs: file_attrs },
+                    );
+                }
+            }
+            resolved
+        };
+        let handle = self.new_handle(SmokeHandle::File(path));
+        Ok(Handle { id, handle })
+    }
+
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+        self.handles
+            .remove(&String::from_utf8_lossy(handle.as_bytes()).into_owned());
+        Ok(smoke_status(id))
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        offset: u64,
+        len: u32,
+    ) -> Result<Data, Self::Error> {
+        let path = self.handle_path(&handle)?;
+        let fs = self.fs.lock().unwrap();
+        match fs.nodes.get(&path) {
+            Some(SmokeNode::File { data, .. }) => {
+                let start = offset as usize;
+                if start >= data.len() {
+                    return Err(StatusCode::Eof);
+                }
+                let end = (start + len as usize).min(data.len());
+                Ok(Data { id, data: data[start..end].to_vec() })
+            }
+            _ => Err(StatusCode::Failure),
+        }
+    }
+
+    async fn write(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<Status, Self::Error> {
+        let path = self.handle_path(&handle)?;
+        let mut fs = self.fs.lock().unwrap();
+        match fs.nodes.get_mut(&path) {
+            Some(SmokeNode::File { data: file_data, .. }) => {
+                let start = offset as usize;
+                if start + data.len() > file_data.len() {
+                    file_data.resize(start + data.len(), 0);
+                }
+                file_data[start..start + data.len()].copy_from_slice(&data);
+                Ok(smoke_status(id))
+            }
+            _ => Err(StatusCode::Failure),
+        }
+    }
+
+    async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        let fs = self.fs.lock().unwrap();
+        let (_, node) = fs.get(&path, false)?;
+        Ok(Attrs { id, attrs: node.attrs() })
+    }
+
+    async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        let fs = self.fs.lock().unwrap();
+        let (_, node) = fs.get(&path, true)?;
+        Ok(Attrs { id, attrs: node.attrs() })
+    }
+
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
+        let path = self.handle_path(&handle)?;
+        let fs = self.fs.lock().unwrap();
+        match fs.nodes.get(&path) {
+            Some(node) => Ok(Attrs { id, attrs: node.attrs() }),
+            None => Err(StatusCode::NoSuchFile),
+        }
+    }
+
+    async fn setstat(
+        &mut self,
+        id: u32,
+        path: String,
+        attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        let mut fs = self.fs.lock().unwrap();
+        let resolved = fs.resolve(&path, true)?;
+        match fs.nodes.get_mut(&resolved) {
+            Some(node) => {
+                SmokeFs::apply_attrs(node, &attrs);
+                Ok(smoke_status(id))
+            }
+            None => Err(StatusCode::NoSuchFile),
+        }
+    }
+
+    async fn fsetstat(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        let path = self.handle_path(&handle)?;
+        let mut fs = self.fs.lock().unwrap();
+        match fs.nodes.get_mut(&path) {
+            Some(node) => {
+                SmokeFs::apply_attrs(node, &attrs);
+                Ok(smoke_status(id))
+            }
+            None => Err(StatusCode::NoSuchFile),
+        }
+    }
+
+    async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+        let resolved = {
+            let fs = self.fs.lock().unwrap();
+            let (resolved, node) = fs.get(&path, true)?;
+            if !matches!(node, SmokeNode::Dir { .. }) {
+                return Err(StatusCode::Failure);
+            }
+            resolved.clone()
+        };
+        let handle = self.new_handle(SmokeHandle::Dir { path: resolved, done: false });
+        Ok(Handle { id, handle })
+    }
+
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
+        let key = String::from_utf8_lossy(handle.as_bytes()).into_owned();
+        let path = match self.handles.get_mut(&key) {
+            Some(SmokeHandle::Dir { path, done }) => {
+                if *done {
+                    return Err(StatusCode::Eof);
+                }
+                *done = true;
+                path.clone()
+            }
+            _ => return Err(StatusCode::Failure),
+        };
+        let fs = self.fs.lock().unwrap();
+        let prefix = if path == "/" { "/".to_string() } else { format!("{path}/") };
+        let mut files = vec![
+            File::new(".", fs.nodes.get(&path).map(|n| n.attrs()).unwrap_or_default()),
+            File::new("..", smoke_attrs(0o040755)),
+        ];
+        let mut names: Vec<String> = fs
+            .nodes
+            .keys()
+            .filter_map(|candidate| {
+                let rest = candidate.strip_prefix(&prefix)?;
+                if rest.is_empty() || rest.contains('/') {
+                    None
+                } else {
+                    Some(rest.to_string())
+                }
+            })
+            .collect();
+        names.sort();
+        for name in names {
+            let child = format!("{prefix}{name}");
+            if let Some(node) = fs.nodes.get(&child) {
+                files.push(File::new(name, node.attrs()));
+            }
+        }
+        Ok(Name { id, files })
+    }
+
+    async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
+        let mut fs = self.fs.lock().unwrap();
+        let resolved = fs.resolve(&filename, false)?;
+        match fs.nodes.get(&resolved) {
+            Some(SmokeNode::Dir { .. }) => Err(StatusCode::Failure),
+            Some(_) => {
+                fs.nodes.remove(&resolved);
+                Ok(smoke_status(id))
+            }
+            None => Err(StatusCode::NoSuchFile),
+        }
+    }
+
+    async fn mkdir(
+        &mut self,
+        id: u32,
+        path: String,
+        attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        let mut fs = self.fs.lock().unwrap();
+        let normalized = SmokeFs::normalize(&path);
+        if fs.nodes.contains_key(&normalized) {
+            return Err(StatusCode::Failure);
+        }
+        fs.require_parent_dir(&normalized)?;
+        let mut dir_attrs = smoke_attrs(0o040755);
+        if let Some(permissions) = attrs.permissions {
+            dir_attrs.permissions = Some(0o040000 | (permissions & 0x0FFF));
+        }
+        fs.nodes.insert(normalized, SmokeNode::Dir { attrs: dir_attrs });
+        Ok(smoke_status(id))
+    }
+
+    async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
+        let mut fs = self.fs.lock().unwrap();
+        let resolved = fs.resolve(&path, false)?;
+        if resolved == "/" {
+            return Err(StatusCode::Failure);
+        }
+        match fs.nodes.get(&resolved) {
+            Some(SmokeNode::Dir { .. }) => {
+                let prefix = format!("{resolved}/");
+                if fs.nodes.keys().any(|key| key.starts_with(&prefix)) {
+                    return Err(StatusCode::Failure);
+                }
+                fs.nodes.remove(&resolved);
+                Ok(smoke_status(id))
+            }
+            Some(_) => Err(StatusCode::Failure),
+            None => Err(StatusCode::NoSuchFile),
+        }
+    }
+
+    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+        let fs = self.fs.lock().unwrap();
+        let resolved = fs.resolve(&path, true)?;
+        Ok(Name { id, files: vec![File::dummy(resolved)] })
+    }
+
+    async fn rename(
+        &mut self,
+        id: u32,
+        oldpath: String,
+        newpath: String,
+    ) -> Result<Status, Self::Error> {
+        let mut fs = self.fs.lock().unwrap();
+        let old_resolved = fs.resolve(&oldpath, false)?;
+        let new_normalized = SmokeFs::normalize(&newpath);
+        if !fs.nodes.contains_key(&old_resolved) {
+            return Err(StatusCode::NoSuchFile);
+        }
+        if fs.nodes.contains_key(&new_normalized) {
+            // SFTPv3 rename does not overwrite (OpenSSH default).
+            return Err(StatusCode::Failure);
+        }
+        fs.require_parent_dir(&new_normalized)?;
+        let prefix = format!("{old_resolved}/");
+        let moved: Vec<(String, SmokeNode)> = fs
+            .nodes
+            .keys()
+            .filter(|key| *key == &old_resolved || key.starts_with(&prefix))
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter_map(|key| fs.nodes.remove(&key).map(|node| (key, node)))
+            .collect();
+        for (key, node) in moved {
+            let suffix = &key[old_resolved.len()..];
+            fs.nodes.insert(format!("{new_normalized}{suffix}"), node);
+        }
+        Ok(smoke_status(id))
+    }
+
+    async fn readlink(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+        let fs = self.fs.lock().unwrap();
+        let (_, node) = fs.get(&path, false)?;
+        match node {
+            SmokeNode::Symlink { target, .. } => Ok(Name {
+                id,
+                files: vec![File::dummy(target.clone())],
+            }),
+            _ => Err(StatusCode::Failure),
+        }
+    }
+
+    async fn symlink(
+        &mut self,
+        id: u32,
+        linkpath: String,
+        targetpath: String,
+    ) -> Result<Status, Self::Error> {
+        let mut fs = self.fs.lock().unwrap();
+        let normalized = SmokeFs::normalize(&linkpath);
+        if fs.nodes.contains_key(&normalized) {
+            return Err(StatusCode::Failure);
+        }
+        fs.require_parent_dir(&normalized)?;
+        fs.nodes.insert(
+            normalized,
+            SmokeNode::Symlink { target: targetpath, attrs: smoke_attrs(0o120777) },
+        );
+        Ok(smoke_status(id))
+    }
 }
