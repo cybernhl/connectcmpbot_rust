@@ -23,6 +23,11 @@ internal interface RusshNativeBridge {
      *
      * 批三 [jumpHosts]：每跳 "host\tport\tusername"、跳間 '\n' 分隔，
      * "" = 無 jump；逐跳 connect_stream + 獨立認證，錯誤歸因第幾跳。
+     *
+     * 批四：[hostKeyCertificates] 廣告 host key certificate 演算法
+     * （algorithm order 內 cert 名稱亦廣告）；[externalAgent] 以外部
+     * ssh-agent 認證（Desktop 限定，[externalAgentSocket] "" =
+     * 平台預設 SSH_AUTH_SOCK/Pageant）。
      */
     fun connect(
         host: String,
@@ -121,6 +126,13 @@ internal interface RusshNativeBridge {
     fun forwardDynamic(handle: Long, bindAddress: String, bindPort: Int): LongArray
 
     fun forwardClose(forwardId: Long)
+
+    /**
+     * Agent forwarding（批四）：裝 provider 後在主 channel 送
+     * auth-agent-req，阻塞到 server 回覆；被拒/逾時拋例外
+     * （provider 槽同時清除）。重複呼叫取代 provider。
+     */
+    fun requestAgentForwarding(handle: Long, provider: RusshAgentCallbacks)
 }
 
 /** 額外 channel 的 Rust 同步回呼；onClosed 每 channel 只觸發一次。 */
@@ -156,7 +168,7 @@ internal interface RusshNativeCallbacks : RusshChannelCallbacks {
     fun onConnectionInfo(kex: String, hostKey: String, cipher: String, mac: String, compression: String)
     fun passwordNeeded(hostname: String, username: String): String?
 
-    /** 每筆 "id\talgorithm\tbase64blob\tkind"。 */
+    /** 每筆 "id\talgorithm\tbase64blob\tkind"（CERTIFICATE 時 blob 為 certificate）。 */
     fun publicKeysNeeded(hostname: String, username: String): Array<String>
 
     /** 回傳 SSH signature blob；null 表示無法簽名。 */
@@ -169,6 +181,24 @@ internal interface RusshNativeCallbacks : RusshChannelCallbacks {
         prompts: Array<String>,
         echo: BooleanArray,
     ): Array<String>?
+
+    /**
+     * hostkeys extension 學習回報（批四，prove 通過才呼叫）。
+     * 每筆 "algorithm\tbase64blob\tfingerprint\tisCert"。
+     */
+    fun onHostKeysUpdated(added: Array<String>, removed: Array<String>)
+}
+
+/**
+ * Agent forwarding provider 的 native callback 形狀（批四）。
+ * identities 每筆 "id\talgorithm\tbase64blob\tkind\tcomment"
+ * （comment 可省略；kind=CERTIFICATE 時 blob 為 OpenSSH
+ * certificate）；agentSign 以 identity 的 id 請 app 簽，回 SSH
+ * signature blob，null = 拒絕（relay 回 agent failure）。
+ */
+internal interface RusshAgentCallbacks {
+    fun agentIdentities(): Array<String>
+    fun agentSign(keyId: String, data: ByteArray): ByteArray?
 }
 
 /**
