@@ -192,6 +192,10 @@ data class SshConnectionConfig(
         emulation: String = "xterm-256color",
         columns: Int = 80,
         rows: Int = 24,
+        algorithmOrder: AlgorithmOrder = AlgorithmOrder(),
+        hostKeyCertificates: Boolean = false,
+        externalAgent: Boolean = false,
+        externalAgentSocket: String? = null,
     ) : this(
         base = ConnectionConfig(
             protocol = CommunicationProtocol.SSH,
@@ -201,7 +205,11 @@ data class SshConnectionConfig(
             emulation = emulation,
             columns = columns,
             rows = rows,
-        )
+        ),
+        algorithmOrder = algorithmOrder,
+        hostKeyCertificates = hostKeyCertificates,
+        externalAgent = externalAgent,
+        externalAgentSocket = externalAgentSocket,
     )
 }
 
