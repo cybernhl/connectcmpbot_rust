@@ -1,6 +1,10 @@
 # kotlin-terminal-all branch：全平台純 Kotlin emulator
 
-狀態：0.A.E-kt（branch 專用版號，tag 同名，與 master 主線版號不混淆）。
+狀態：0.A.F-kt（branch 專用版號，tag 同名，與 master 主線版號不混淆）。
+0.A.E-kt 燒版勿 depend：CI run 163 全綠，但 JitPack 落 default
+build image，russh native cross 全失敗（windows dlltool getrandom、
+zig targets exit=1；主線 0.A.B/C/D 皆 latest image 成功），與終端機
+改動無關，依慣例跳下一字母重發。
 基底 master 3e18fdc（0.A.D）；舊 `kotlin-terminal` branch @4dba931
 （0.0.R Desktop 純 Kotlin 版）原樣保留未動，本 branch 為新切
 `kotlin-terminal-all`，emulator 原始碼自舊 branch 取出移入 commonMain。
@@ -27,8 +31,8 @@
   shared JVM jar 不再含 jni_cb_term 五 target native，AAR 不再帶
   termlib（russh native 不受影響）。
 - AppDemo 不切 branch depend（預設不動 master 線）；驗證靠本 repo CI
-  三平台 job + JitPack 0.A.E-kt 實下載。AppDemo 要試時把 shared
-  座標換 0.A.E-kt 即可，API 形狀與主線相同（factory/Terminal 簽名不變）。
+  三平台 job + JitPack 0.A.F-kt 實下載。AppDemo 要試時把 shared
+  座標換 0.A.F-kt 即可，API 形狀與主線相同（factory/Terminal 簽名不變）。
 
 ## 與 libvterm 版差異 / 缺項
 

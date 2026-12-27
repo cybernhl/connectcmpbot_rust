@@ -6,7 +6,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.sp
 
 /**
- * Terminal 抽象層（kotlin-terminal-all branch，0.A.E-kt）。
+ * Terminal 抽象層（kotlin-terminal-all branch，0.A.F-kt）。
  *
  * 本 branch 全平台純 Kotlin emulator：Desktop(JVM)/Android/iOS 共用
  * commonMain 的 [VtTerminalEmulator] + [KotlinTerminal] Canvas 渲染，

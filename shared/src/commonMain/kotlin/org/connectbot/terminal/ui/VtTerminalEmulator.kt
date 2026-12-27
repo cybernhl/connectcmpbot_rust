@@ -6,7 +6,7 @@ import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * 全平台純 Kotlin VT/xterm emulator（kotlin-terminal-all branch，
- * 0.A.E-kt）。Desktop(JVM)/Android/iOS 共用同一份 commonMain 實作，
+ * 0.A.F-kt）。Desktop(JVM)/Android/iOS 共用同一份 commonMain 實作，
  * 取代主線的 libvterm JNI（Desktop）、真 termlib AAR（Android）與
  * libvterm cinterop staticlib（iOS）；主線 master 不受影響。
  *

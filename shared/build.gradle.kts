@@ -11,11 +11,11 @@ plugins {
 }
 
 // JitPack 發布：版號字母遞增（0.0.A 起步），正式版號由專案主人自己改。
-// kotlin-terminal-all branch 版號加 -kt 後綴（0.A.E-kt），與 master
+// kotlin-terminal-all branch 版號加 -kt 後綴（0.A.F-kt），與 master
 // 主線版號不混淆；tag 同名。
 // JitPack 以 git tag 為版本，座標 com.github.cybernhl.connectcmpbot_rust:shared:<tag>。
 group = "com.github.cybernhl.connectcmpbot_rust"
-version = "0.A.E-kt"
+version = "0.A.F-kt"
 
 val isMacHost: Boolean =
     System.getProperty("os.name").lowercase().contains("mac")
