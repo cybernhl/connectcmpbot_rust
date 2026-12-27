@@ -26,6 +26,7 @@ import idv.neo.communication.SftpResult
 import idv.neo.communication.SftpStatusCode
 import idv.neo.communication.SshProxy
 import idv.neo.communication.SshTransport
+import idv.neo.communication.SshUnixForwarding
 import idv.neo.communication.TransportState
 import idv.neo.communication.UnsupportedSshFeature
 import kotlin.concurrent.Volatile
@@ -63,9 +64,15 @@ import kotlinx.coroutines.withContext
  * （identities/sign only），外部 ssh-agent 認證 Desktop 限定
  * （Android/iOS 開啟明確拋 [UnsupportedSshFeature]），及批五
  * SFTP：openSftp 經 russh-sftp RawSftpSession（選型見
- * docs/SFTP.md），handle 制介面對齊 cbssh。
- * X11 尚未暴露，呼叫時拋 [UnsupportedSshFeature]
- * （engine=RUSSH），不假裝成功。
+ * docs/SFTP.md），handle 制介面對齊 cbssh，及批六長尾：
+ * X11 forwarding（Desktop 限定，x11-req + x11 channel relay 到
+ * 本機 X server，fake cookie 產生、真 cookie app 提供才換）、
+ * Unix socket forwarding 雙向（direct-streamlocal +
+ * streamlocal-forward，Windows 無 UDS relay 呼叫拋錯）、proxy
+ * 連出 SOCKS5/HTTP CONNECT（只套第一跳、目標交 proxy 解析）。
+ * GSSAPI / FIDO2 / PIV 不支援且不假裝（見
+ * [SshEngineCapabilities.RUSSH] 說明）；ed448 host key russh
+ * 本體無此演算法。
  *
  * 私鑰不進 Rust：publickey/certificate 認證經
  * [SshCallbacks.onSignatureRequest] 外包簽名。
@@ -107,6 +114,7 @@ class RusshTransport(
     private val channelsMutex = kotlinx.coroutines.sync.Mutex()
     private val openChannels = mutableSetOf<RusshChannel>()
     private val openForwardings = mutableSetOf<RusshForwarding>()
+    private val openUnixForwardings = mutableSetOf<RusshUnixForwarding>()
     private val openSftpClients = mutableSetOf<RusshSftpClient>()
 
     /** 短臨界區（只動集合）；Rust callback thread 也會呼叫，故不用 suspend lock。 */
@@ -155,10 +163,26 @@ class RusshTransport(
                 "jump host username invalid"
             }
         }
-        when (config.proxy) {
-            is SshProxy.Socks5 -> requireCapability(SshCapability.PROXY_SOCKS)
-            is SshProxy.HttpConnect -> requireCapability(SshCapability.PROXY_HTTP)
+        // 批六 proxy 連出：兩種都已接通，設定驗證明確拋錯。
+        when (val proxy = config.proxy) {
+            is SshProxy.Socks5 -> {
+                requireCapability(SshCapability.PROXY_SOCKS)
+                validateProxy(proxy.host, proxy.port, proxy.username, proxy.password)
+            }
+            is SshProxy.HttpConnect -> {
+                requireCapability(SshCapability.PROXY_HTTP)
+                validateProxy(proxy.host, proxy.port, proxy.username, proxy.password)
+            }
             SshProxy.None -> Unit
+        }
+        // 批六 GSSAPI 誠實標不支援：russh 只有協定層、無平台 GSS。
+        if (config.gssapi) {
+            throw UnsupportedSshFeature(
+                SshCapability.AUTH_GSSAPI, engine, platform,
+                "russh has only the gssapi-with-mic protocol layer " +
+                    "(GssapiAuthenticator trait); no platform GSS mechanism " +
+                    "(libgssapi_krb5/SSPI/JGSS) is bundled in russh-ffi",
+            )
         }
         // 批四外部 agent：Desktop 才有 agent 可連，Android/iOS 明確不支援。
         if (config.externalAgent) {
@@ -242,6 +266,31 @@ class RusshTransport(
                     hostKeyCertificates = config.hostKeyCertificates,
                     externalAgent = config.externalAgent,
                     externalAgentSocket = config.externalAgentSocket ?: "",
+                    proxyKind = when (config.proxy) {
+                        SshProxy.None -> 0
+                        is SshProxy.Socks5 -> 1
+                        is SshProxy.HttpConnect -> 2
+                    },
+                    proxyHost = when (val proxy = config.proxy) {
+                        SshProxy.None -> ""
+                        is SshProxy.Socks5 -> proxy.host
+                        is SshProxy.HttpConnect -> proxy.host
+                    },
+                    proxyPort = when (val proxy = config.proxy) {
+                        SshProxy.None -> 0
+                        is SshProxy.Socks5 -> proxy.port
+                        is SshProxy.HttpConnect -> proxy.port
+                    },
+                    proxyUsername = when (val proxy = config.proxy) {
+                        SshProxy.None -> ""
+                        is SshProxy.Socks5 -> proxy.username ?: ""
+                        is SshProxy.HttpConnect -> proxy.username ?: ""
+                    },
+                    proxyPassword = when (val proxy = config.proxy) {
+                        SshProxy.None -> ""
+                        is SshProxy.Socks5 -> proxy.password ?: ""
+                        is SshProxy.HttpConnect -> proxy.password ?: ""
+                    },
                     callbacks = nativeCallbacks,
                 )
             }
@@ -270,6 +319,9 @@ class RusshTransport(
         val forwardingsToClose =
             synchronizedChannels { openForwardings.toList().also { openForwardings.clear() } }
         forwardingsToClose.forEach { it.close() }
+        val unixForwardingsToClose =
+            synchronizedChannels { openUnixForwardings.toList().also { openUnixForwardings.clear() } }
+        unixForwardingsToClose.forEach { it.close() }
         val channelsToClose = synchronizedChannels { openChannels.toList().also { openChannels.clear() } }
         channelsToClose.forEach { it.close() }
         val sftpToClose = synchronizedChannels { openSftpClients.toList().also { openSftpClients.clear() } }
@@ -432,6 +484,16 @@ class RusshTransport(
 
     // ---- Forwarding（批三）：local / remote / SOCKS5 dynamic ----
 
+    private fun validateProxy(host: String, port: Int, username: String?, password: String?) {
+        require(host.isNotBlank()) { "proxy host is blank" }
+        require(port in 1..65535) { "proxy port out of range: $port" }
+        require((username?.length ?: 0) <= 255) { "proxy username too long" }
+        require((password?.length ?: 0) <= 255) { "proxy password too long" }
+        require(password == null || username != null) {
+            "proxy password without username"
+        }
+    }
+
     private fun checkConnectedForForward() {
         check(handle >= 0 && _state.value == TransportState.Connected) {
             "russh forwarding before connect"
@@ -522,10 +584,97 @@ class RusshTransport(
         }
     }
 
-    // ---- 尚未暴露的 SSH 專屬能力：明確拋不支援 ----
+    // ---- X11 / Unix socket forwarding（批六）----
 
-    override suspend fun requestX11(singleConnection: Boolean) {
+    /**
+     * X11 forwarding（Desktop 限定）：主 channel 送 x11-req，
+     * server 開 x11 channel 時 ffi relay 到本機 X server。
+     * Android/iOS capability 無此項，明確拋 [UnsupportedSshFeature]。
+     */
+    override suspend fun requestX11(
+        singleConnection: Boolean,
+        display: String?,
+        authCookie: String?,
+    ) {
         requireCapability(SshCapability.X11_FORWARDING)
+        val h = handle
+        check(h >= 0 && _state.value == TransportState.Connected) {
+            "russh requestX11 before connect"
+        }
+        require(authCookie == null || authCookie.matches(Regex("[0-9a-fA-F]{32}"))) {
+            "X11 authCookie must be 32 hex characters (16 bytes)"
+        }
+        withContext(russhIoDispatcher) {
+            nativeBridge.requestX11(h, singleConnection, display ?: "", authCookie ?: "")
+        }
+    }
+
+    override suspend fun forwardUnixLocal(
+        localSocketPath: String,
+        remoteSocketPath: String,
+    ): SshUnixForwarding {
+        requireCapability(SshCapability.FORWARD_UNIX_SOCKET)
+        checkConnectedForForward()
+        validateUnixPath(localSocketPath, "local")
+        validateUnixPath(remoteSocketPath, "remote")
+        val h = handle
+        val result = withContext(russhIoDispatcher) {
+            nativeBridge.forwardUnixLocal(h, localSocketPath, remoteSocketPath)
+        }
+        return registerUnixForwarding(result, localSocketPath, remoteSocketPath)
+    }
+
+    override suspend fun forwardUnixRemote(
+        remoteSocketPath: String,
+        localSocketPath: String,
+    ): SshUnixForwarding {
+        requireCapability(SshCapability.FORWARD_UNIX_SOCKET)
+        checkConnectedForForward()
+        validateUnixPath(remoteSocketPath, "remote")
+        validateUnixPath(localSocketPath, "local")
+        val h = handle
+        val result = withContext(russhIoDispatcher) {
+            nativeBridge.forwardUnixRemote(h, remoteSocketPath, localSocketPath)
+        }
+        return registerUnixForwarding(result, localSocketPath, remoteSocketPath)
+    }
+
+    private fun validateUnixPath(path: String, role: String) {
+        require(path.isNotBlank()) { "unix forward $role socket path is blank" }
+        require(!path.startsWith("@")) {
+            "unix forward $role abstract socket path not supported: $path"
+        }
+        require(path.encodeToByteArray().size < 104) {
+            "unix forward $role socket path too long (>= 104 bytes): $path"
+        }
+    }
+
+    private fun registerUnixForwarding(
+        result: LongArray,
+        localSocketPath: String,
+        remoteSocketPath: String,
+    ): SshUnixForwarding {
+        check(result.size == 2) { "russh unix forward result malformed" }
+        val forwarding = RusshUnixForwarding(result[0], localSocketPath, remoteSocketPath)
+        synchronizedChannels { openUnixForwardings.add(forwarding) }
+        return forwarding
+    }
+
+    /** Unix forwarding handle；close 共用 ffi forwardClose。 */
+    private inner class RusshUnixForwarding(
+        private val forwardId: Long,
+        override val localSocketPath: String,
+        override val remoteSocketPath: String,
+    ) : SshUnixForwarding {
+        @Volatile
+        private var closed = false
+
+        override fun close() {
+            if (closed) return
+            closed = true
+            synchronizedChannels { openUnixForwardings.remove(this) }
+            nativeBridge.forwardClose(forwardId)
+        }
     }
 
     /**

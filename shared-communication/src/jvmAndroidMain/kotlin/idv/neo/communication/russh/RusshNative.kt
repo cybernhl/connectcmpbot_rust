@@ -80,6 +80,11 @@ internal object RusshNative {
         hostKeyCertificates: Boolean,
         externalAgent: Boolean,
         externalAgentSocket: String,
+        proxyKind: Int,
+        proxyHost: String,
+        proxyPort: Int,
+        proxyUsername: String,
+        proxyPassword: String,
         callbacks: RusshNativeCallbacks,
     ): Long
 
@@ -145,6 +150,19 @@ internal object RusshNative {
     // Agent forwarding（批四）：阻塞等 server reply，被拒 Rust throw。
     external fun requestAgentForwarding(handle: Long, provider: RusshAgentCallbacks)
 
+    // X11 / Unix socket forwarding（批六）：阻塞等 reply/bind，
+    // 被拒/失敗 Rust throw；forwardUnix* 回 longArrayOf(id, 0)。
+    external fun requestX11(
+        handle: Long,
+        singleConnection: Boolean,
+        display: String,
+        authCookie: String,
+    )
+
+    external fun forwardUnixLocal(handle: Long, localPath: String, remotePath: String): LongArray
+
+    external fun forwardUnixRemote(handle: Long, remotePath: String, localPath: String): LongArray
+
     // SFTP（批五）：openSftp 回 longArrayOf(sftpId, protocolVersion)；
     // sftpRequest codec 見 RusshSftpCodec，錯誤 Rust throw 且訊息
     // 帶 SFTP_STATUS/PROTOCOL/IO 前綴。
@@ -181,6 +199,11 @@ internal class JniRusshNativeBridge : RusshNativeBridge {
         hostKeyCertificates: Boolean,
         externalAgent: Boolean,
         externalAgentSocket: String,
+        proxyKind: Int,
+        proxyHost: String,
+        proxyPort: Int,
+        proxyUsername: String,
+        proxyPassword: String,
         callbacks: RusshNativeCallbacks,
     ): Long {
         RusshNative.ensureLoaded()
@@ -190,7 +213,8 @@ internal class JniRusshNativeBridge : RusshNativeBridge {
             cryptoPreset, kexOrder, hostKeyOrder, cipherOrder,
             macOrder, compressionOrder, rekeyAfterMs, rekeyAfterBytes,
             ipVersion, jumpHosts, hostKeyCertificates, externalAgent,
-            externalAgentSocket, callbacks,
+            externalAgentSocket, proxyKind, proxyHost, proxyPort,
+            proxyUsername, proxyPassword, callbacks,
         )
     }
 
@@ -272,6 +296,26 @@ internal class JniRusshNativeBridge : RusshNativeBridge {
     override fun requestAgentForwarding(handle: Long, provider: RusshAgentCallbacks) {
         RusshNative.ensureLoaded()
         RusshNative.requestAgentForwarding(handle, provider)
+    }
+
+    override fun requestX11(
+        handle: Long,
+        singleConnection: Boolean,
+        display: String,
+        authCookie: String,
+    ) {
+        RusshNative.ensureLoaded()
+        RusshNative.requestX11(handle, singleConnection, display, authCookie)
+    }
+
+    override fun forwardUnixLocal(handle: Long, localPath: String, remotePath: String): LongArray {
+        RusshNative.ensureLoaded()
+        return RusshNative.forwardUnixLocal(handle, localPath, remotePath)
+    }
+
+    override fun forwardUnixRemote(handle: Long, remotePath: String, localPath: String): LongArray {
+        RusshNative.ensureLoaded()
+        return RusshNative.forwardUnixRemote(handle, remotePath, localPath)
     }
 
     override fun openSftp(handle: Long): LongArray {

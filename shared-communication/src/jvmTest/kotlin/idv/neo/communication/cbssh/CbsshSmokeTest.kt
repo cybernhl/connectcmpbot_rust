@@ -11,6 +11,7 @@ import idv.neo.communication.SshCallbacks
 import idv.neo.communication.SshCapability
 import idv.neo.communication.SshConnectionConfig
 import idv.neo.communication.SshExit
+import idv.neo.communication.SmokeProxyServer
 import idv.neo.communication.SshProxy
 import idv.neo.communication.TransportState
 import idv.neo.communication.UnsupportedSshFeature
@@ -371,16 +372,22 @@ class CbsshSmokeTest {
     @Test
     fun unsupportedConfigAndHostKeyRejectAreExplicit() = runBlocking {
         if (port == null) { println("CBSSH-SMOKE-SKIP"); return@runBlocking }
-        val proxyTransport = CbsshTransport()
-        val proxyError = assertFailsWith<UnsupportedSshFeature> {
-            proxyTransport.connect(
+        // 批六：proxy 已接通（見 batch6ProxyOutbound）；GSSAPI 仍
+        // 誠實標不支援（sshlib 無 GSSAPI API），開啟即拋。
+        val gssapiTransport = CbsshTransport()
+        val gssapiError = assertFailsWith<UnsupportedSshFeature> {
+            gssapiTransport.connect(
                 SshConnectionConfig(
                     hostname = "127.0.0.1", port = port!!, username = "demo",
-                ).copy(proxy = SshProxy.Socks5("127.0.0.1", 1080)),
+                ).copy(gssapi = true),
                 passwordCallbacks(),
             )
         }
-        assertEquals(SshCapability.PROXY_SOCKS, proxyError.feature)
+        assertEquals(SshCapability.AUTH_GSSAPI, gssapiError.feature)
+        val unixError = assertFailsWith<UnsupportedSshFeature> {
+            CbsshTransport().forwardUnixLocal("/tmp/cb6-a.sock", "/tmp/cb6-b.sock")
+        }
+        assertEquals(SshCapability.FORWARD_UNIX_SOCKET, unixError.feature)
 
         val rejectTransport = CbsshTransport()
         assertFailsWith<CbsshException> {
@@ -397,6 +404,126 @@ class CbsshSmokeTest {
         }
         assertEquals(TransportState.Error, rejectTransport.state.value)
         println("CBSSH-SMOKE-UNSUPPORTED-OK")
+    }
+
+    /**
+     * 批六 proxy 連出真連線驗證（與 russh 形狀一致）：capability
+     * 25 項；SOCKS5（含認證、domain 目標）與 HTTP CONNECT（含
+     * Basic 認證）經本機 proxy 連 smoke server shell echo；SOCKS5
+     * 密碼錯誤明確失敗。X11/unix socket/GSSAPI 不假裝。
+     */
+    @Test
+    fun batch6ProxyOutbound() = runBlocking {
+        if (port == null) { println("CBSSH-SMOKE-SKIP"); return@runBlocking }
+        val probe = CbsshTransport()
+        assertEquals(25, probe.capabilities.size, "cbssh capability count")
+        for (capability in listOf(SshCapability.PROXY_SOCKS, SshCapability.PROXY_HTTP)) {
+            assertTrue(capability in probe.capabilities, "missing capability $capability")
+        }
+        for (capability in listOf(
+            SshCapability.X11_FORWARDING,
+            SshCapability.FORWARD_UNIX_SOCKET,
+            SshCapability.AUTH_GSSAPI,
+            SshCapability.AUTH_PIV,
+        )) {
+            assertTrue(capability !in probe.capabilities, "must not claim $capability")
+        }
+
+        suspend fun shellEchoViaProxy(
+            proxy: SshProxy,
+            payload: String,
+        ): CbsshTransport {
+            val transport = CbsshTransport()
+            val received = async {
+                val sb = StringBuilder()
+                transport.incoming.first { data ->
+                    sb.append(data.decodeToString())
+                    sb.contains("SMOKE-ECHO:$payload")
+                }
+                sb.toString()
+            }
+            withTimeout(30_000) {
+                transport.connect(
+                    SshConnectionConfig(hostname = "localhost", port = port!!, username = "demo")
+                        .copy(proxy = proxy),
+                    passwordCallbacks(),
+                )
+            }
+            assertEquals(TransportState.Connected, transport.state.value)
+            transport.write("$payload\n".encodeToByteArray())
+            assertTrue(withTimeout(15_000) { received.await() }.contains("SMOKE-OK"))
+            return transport
+        }
+
+        val socksProxy = SmokeProxyServer(
+            SmokeProxyServer.Kind.SOCKS5,
+            expectedUsername = "proxy-user",
+            expectedPassword = "proxy-pass",
+        )
+        try {
+            val viaSocks = shellEchoViaProxy(
+                SshProxy.Socks5(
+                    host = "127.0.0.1",
+                    port = socksProxy.port,
+                    username = "proxy-user",
+                    password = "proxy-pass",
+                ),
+                "via-cbssh-socks-proxy",
+            )
+            assertTrue(socksProxy.authOk, "socks proxy auth not verified")
+            assertEquals("localhost:${port!!}", socksProxy.lastTarget)
+            println("CBSSH-SMOKE-PROXY-SOCKS-OK")
+            viaSocks.close()
+
+            // 密碼錯誤明確失敗，不假裝直連。
+            val badProxy = CbsshTransport()
+            assertFailsWith<Exception> {
+                withTimeout(30_000) {
+                    badProxy.connect(
+                        SshConnectionConfig(
+                            hostname = "localhost", port = port!!, username = "demo",
+                        ).copy(
+                            proxy = SshProxy.Socks5(
+                                host = "127.0.0.1",
+                                port = socksProxy.port,
+                                username = "proxy-user",
+                                password = "wrong-pass",
+                            )
+                        ),
+                        passwordCallbacks(),
+                    )
+                }
+            }
+            badProxy.close()
+            println("CBSSH-SMOKE-PROXY-SOCKS-AUTH-REFUSED-OK")
+        } finally {
+            socksProxy.close()
+        }
+
+        val httpProxy = SmokeProxyServer(
+            SmokeProxyServer.Kind.HTTP_CONNECT,
+            expectedUsername = "proxy-user",
+            expectedPassword = "proxy-pass",
+        )
+        try {
+            val viaHttp = shellEchoViaProxy(
+                SshProxy.HttpConnect(
+                    host = "127.0.0.1",
+                    port = httpProxy.port,
+                    username = "proxy-user",
+                    password = "proxy-pass",
+                ),
+                "via-cbssh-http-proxy",
+            )
+            assertTrue(httpProxy.authOk, "http proxy auth not verified")
+            assertEquals("localhost:${port!!}", httpProxy.lastTarget)
+            println("CBSSH-SMOKE-PROXY-HTTP-OK")
+            viaHttp.close()
+        } finally {
+            httpProxy.close()
+        }
+        println("CBSSH-SMOKE-PROXY-OK")
+        println("CBSSH-SMOKE-BATCH6-OK")
     }
 
     /**

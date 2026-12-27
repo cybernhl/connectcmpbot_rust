@@ -122,6 +122,14 @@ typedef struct CbRusshAgentCallbacks {
  *   password 前，含 cert identity）：unix 走 external_agent_socket
  *   UDS（"" = SSH_AUTH_SOCK），Windows 走 named pipe（"" = Pageant）。
  *   Android/iOS 無外部 agent，Kotlin 層明確擋下不進到這裡。
+ *
+ * 批六 proxy 連出：
+ * - proxy_kind：0 = 無，1 = SOCKS5（TCP CONNECT，no-auth 或
+ *   username/password），2 = HTTP CONNECT（可選 Basic
+ *   Proxy-Authorization）。只套第一跳連線（有 jump 時連第一台
+ *   jump host）；目標 hostname 交 proxy 解析、不在本機解析，
+ *   ip_version 只篩 proxy 本身位址族。proxy_username "" = 不送
+ *   認證。握手失敗/被拒回 -1 + err_buf，不假裝直連。
  */
 int64_t cb_russh_connect(const char *host, int32_t port, const char *username,
                          const char *term, int32_t columns, int32_t rows,
@@ -136,6 +144,9 @@ int64_t cb_russh_connect(const char *host, int32_t port, const char *username,
                          int32_t host_key_certificates,
                          int32_t external_agent,
                          const char *external_agent_socket,
+                         int32_t proxy_kind, const char *proxy_host,
+                         int32_t proxy_port, const char *proxy_username,
+                         const char *proxy_password,
                          const CbRusshCallbacks *callbacks, void *user,
                          char *err_buf, int32_t err_cap);
 
@@ -225,6 +236,38 @@ int32_t cb_russh_request_agent_forwarding(int64_t handle,
                                           const CbRusshAgentCallbacks *callbacks,
                                           void *user,
                                           char *err_buf, int32_t err_cap);
+
+/*
+ * X11 forwarding（批六）：主 channel 送 x11-req
+ * （MIT-MAGIC-COOKIE-1 + ffi 產生的 fake cookie），阻塞到 server
+ * 回覆；成功回 0，被拒/逾時回 -1 + err_buf（target 槽同時清除）。
+ * display "" = 環境 DISPLAY（":0"/"host:0.0"/"unix/:0"），本機
+ * display 先試 /tmp/.X11-unix/X<n> 再 TCP 6000+<n>。auth_cookie
+ * 為本機 X server 真 cookie（32 hex），給了才在 X11 setup 封包
+ * 把 fake 換成真；"" = 原樣 relay。Kotlin 層限定 Desktop，
+ * Android/iOS 不進到這裡（capability 明確標示）。
+ */
+int32_t cb_russh_request_x11(int64_t handle, int32_t single_connection,
+                             const char *display, const char *auth_cookie,
+                             char *err_buf, int32_t err_cap);
+
+/*
+ * Unix socket forwarding（批六）：local 在 local_path listen、
+ * relay 到 direct-streamlocal@openssh.com 的 remote_path；remote
+ * 以 streamlocal-forward@openssh.com 請 server 在 remote_path
+ * listen、forwarded-streamlocal relay 到本機 local_path。成功回
+ * forward id（>0），失敗回 -1 + err_buf；close 走
+ * cb_russh_forward_close（local 另移除自己建立的 socket 檔，
+ * remote 送 cancel-streamlocal-forward）。路徑須為檔案系統路徑
+ * （abstract socket 不支援、長度 < 104）；Windows 無 UDS relay，
+ * 回 -1 明確報錯。
+ */
+int64_t cb_russh_forward_unix_local(int64_t handle, const char *local_path,
+                                    const char *remote_path,
+                                    char *err_buf, int32_t err_cap);
+int64_t cb_russh_forward_unix_remote(int64_t handle, const char *remote_path,
+                                     const char *local_path,
+                                     char *err_buf, int32_t err_cap);
 
 /*
  * SFTP（批五）：三入口 + binary codec（Kotlin RusshSftpCodec，

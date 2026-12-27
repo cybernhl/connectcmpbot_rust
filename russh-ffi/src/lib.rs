@@ -53,9 +53,23 @@
 //! plus 批五 SFTP: russh-sftp RawSftpSession behind a 3-entry ffi
 //! surface (open/request/close) with a binary op codec shared with
 //! Kotlin RusshSftpCodec; server status replies keep their status
-//! code in the error prefix for Kotlin SftpResult classification.
-//! X11 is not exposed here yet; the Kotlin layer reports it as
-//! UnsupportedSshFeature.
+//! code in the error prefix for Kotlin SftpResult classification,
+//! plus 批六 long tail: X11 forwarding (x11-req on the main channel
+//! with a generated fake MIT-MAGIC-COOKIE-1; server-opened x11
+//! channels relay to the local X server -- unix socket first, then
+//! TCP 6000+display -- swapping the fake cookie for the real one in
+//! the X11 setup packet when the app supplies it; Desktop only at
+//! the Kotlin layer), Unix socket forwarding (local listener ->
+//! direct-streamlocal, streamlocal-forward -> forwarded-streamlocal
+//! -> local socket; unix only, Windows reports an error), and proxy
+//! egress (SOCKS5 / HTTP CONNECT handshake before connect_stream,
+//! first hop only, target resolved by the proxy). GSSAPI is NOT
+//! wired: russh has only the gssapi-with-mic protocol layer plus a
+//! GssapiAuthenticator trait, no bundled platform GSS mechanism
+//! (libgssapi_krb5 / SSPI / JGSS), so the Kotlin layer reports
+//! AUTH_GSSAPI unsupported with that reason instead of pretending.
+//! FIDO2/PIV keys are likewise reported, never faked; ed448 host
+//! keys are not in russh at all (unknown-algorithm error).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -537,12 +551,46 @@ fn find_remote_route(
         .cloned()
 }
 
+/// Combined read+write stream for X11 relay (unix socket or TCP).
+trait AsyncReadWriteUnpin:
+    tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send
+{
+}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> AsyncReadWriteUnpin for T {}
+
 /// Agent-forwarding provider slot shared between the final hop's
 /// Handler (server-opened agent channels) and the Session
 /// (request_agent_forwarding installs the provider). Intermediate
 /// jump handlers get their own empty slot, so a jump server cannot
 /// reach the provider.
 type AgentProviderSlot = Arc<Mutex<Option<Arc<dyn AgentProviderCallbacks>>>>;
+
+/// X11 forwarding target (批六): installed by request_x11 on the
+/// final hop only; server-opened x11 channels relay here. The fake
+/// cookie is what x11-req told the server; the real cookie (app
+/// supplied, hex) replaces it in the X11 setup packet.
+#[derive(Clone)]
+struct X11Target {
+    /// None = local display (unix socket, then TCP loopback).
+    display_host: Option<String>,
+    display_number: u32,
+    fake_cookie: String,
+    real_cookie: Option<String>,
+    single_connection: bool,
+}
+
+type X11Slot = Arc<Mutex<Option<X11Target>>>;
+
+/// One remote streamlocal route (批六): server-opened
+/// forwarded-streamlocal channels for `remote_path` relay to the
+/// local Unix socket at `local_path`.
+#[derive(Clone)]
+struct StreamLocalRoute {
+    remote_path: String,
+    local_path: String,
+}
+
+type StreamLocalRoutes = Arc<Mutex<Vec<StreamLocalRoute>>>;
 
 /// OpenSSH-style SHA256 fingerprint ("SHA256:<base64-nopad>") over a
 /// key/certificate blob. Plain keys could use PublicKey::fingerprint,
@@ -619,6 +667,11 @@ struct Handler {
     port: u16,
     remote_routes: RemoteRoutes,
     agent_provider: AgentProviderSlot,
+    /// X11 target slot (批六); only the final hop's handler ever
+    /// gets one installed, jump servers cannot reach the X server.
+    x11: X11Slot,
+    /// Remote streamlocal routes (批六), final hop only.
+    streamlocal_routes: StreamLocalRoutes,
     /// Previously announced+proven host keys (hostkeys-00 learning);
     /// only the final hop's handler ever sees announcements in
     /// practice, but each hop tracks its own.
@@ -809,6 +862,104 @@ impl client::Handler for Handler {
                 );
                 reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
             }
+        }
+        Ok(())
+    }
+
+    /// X11 forwarding (批六): the server opened an x11 channel.
+    /// Only accepted when request_x11 installed a target; relayed
+    /// to the local X server with fake->real cookie swap when the
+    /// app supplied the real cookie.
+    async fn server_channel_open_x11(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let target = {
+            let mut slot = self.x11.lock().unwrap();
+            match slot.clone() {
+                Some(target) => {
+                    if target.single_connection {
+                        *slot = None;
+                    }
+                    Some(target)
+                }
+                None => None,
+            }
+        };
+        let Some(target) = target else {
+            eprintln!("russh-ffi: rejecting x11 channel (no X11 forwarding requested)");
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        match connect_x_server(&target).await {
+            Ok(stream) => {
+                reply.accept().await;
+                tokio::spawn(relay_x11(channel.into_stream(), stream, target));
+            }
+            Err(e) => {
+                eprintln!("russh-ffi: x11 local X server connect failed: {e}");
+                reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Remote Unix socket forwarding (批六): the server opened a
+    /// forwarded-streamlocal channel. Only paths with a live route
+    /// (forward_unix_remote) are accepted; relayed to the local
+    /// Unix socket.
+    async fn server_channel_open_forwarded_streamlocal(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        socket_path: &str,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let route = self
+            .streamlocal_routes
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|route| route.remote_path == socket_path)
+            .cloned();
+        let Some(route) = route else {
+            eprintln!(
+                "russh-ffi: rejecting forwarded-streamlocal for {socket_path} (no route)"
+            );
+            reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+            return Ok(());
+        };
+        #[cfg(unix)]
+        {
+            match tokio::net::UnixStream::connect(&route.local_path).await {
+                Ok(mut stream) => {
+                    reply.accept().await;
+                    tokio::spawn(async move {
+                        let mut channel_stream = channel.into_stream();
+                        let _ =
+                            tokio::io::copy_bidirectional(&mut stream, &mut channel_stream).await;
+                    });
+                }
+                Err(e) => {
+                    eprintln!(
+                        "russh-ffi: streamlocal dest {} connect failed: {e}",
+                        route.local_path
+                    );
+                    reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = route;
+            eprintln!("russh-ffi: unix socket forwarding is not supported on this platform");
+            reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
         }
         Ok(())
     }
@@ -1059,6 +1210,11 @@ struct Session {
     /// Agent-forwarding provider slot shared with the final hop's
     /// Handler (批四).
     agent_provider: AgentProviderSlot,
+    /// X11 target slot shared with the final hop's Handler (批六).
+    x11: X11Slot,
+    /// Remote streamlocal routes shared with the final hop's
+    /// Handler (批六).
+    streamlocal_routes: StreamLocalRoutes,
     /// Main shell channel write half, retained so agent forwarding
     /// can send auth-agent-req on it after connect (批四).
     main_writer: Arc<russh::ChannelWriteHalf<client::Msg>>,
@@ -1113,6 +1269,15 @@ struct ConnectParams {
     /// 批四：agent socket 路徑（unix UDS / Windows named pipe）；
     /// "" = 平台預設（SSH_AUTH_SOCK / Pageant）。
     external_agent_socket: String,
+    /// 批六 proxy 連出：0 = 無，1 = SOCKS5，2 = HTTP CONNECT。
+    /// 只套第一跳；目標 hostname 交 proxy 解析，ip_version 只篩
+    /// proxy 本身的位址族。
+    proxy_kind: i32,
+    proxy_host: String,
+    proxy_port: i32,
+    /// "" = 不送認證（SOCKS5 no-auth / HTTP 無 Proxy-Authorization）。
+    proxy_username: String,
+    proxy_password: String,
 }
 
 /// Jump host 一跳（對齊 Kotlin JumpHost / cbssh Hop 形狀）。
@@ -1611,6 +1776,14 @@ async fn connect_tcp(
 enum HopStream {
     Tcp(tokio::net::TcpStream),
     Channel(russh::ChannelStream<client::Msg>),
+    /// Proxy egress (批六): TCP stream after SOCKS5 / HTTP CONNECT
+    /// handshake; `leftover` holds bytes read past the proxy reply
+    /// (HTTP headers can share a segment with the SSH banner) and
+    /// must be served before the socket.
+    Proxy {
+        stream: tokio::net::TcpStream,
+        leftover: std::collections::VecDeque<u8>,
+    },
 }
 
 impl tokio::io::AsyncRead for HopStream {
@@ -1622,6 +1795,22 @@ impl tokio::io::AsyncRead for HopStream {
         match &mut *self {
             HopStream::Tcp(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
             HopStream::Channel(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+            HopStream::Proxy { stream, leftover } => {
+                if !leftover.is_empty() {
+                    let n = leftover.len().min(buf.remaining());
+                    let (head, _) = leftover.as_slices();
+                    let take = head.len().min(n);
+                    buf.put_slice(&head[..take]);
+                    if take < n {
+                        // VecDeque wrapped: serve the second slice too.
+                        let (_, tail) = leftover.as_slices();
+                        buf.put_slice(&tail[..n - take]);
+                    }
+                    leftover.drain(..n);
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                std::pin::Pin::new(stream).poll_read(cx, buf)
+            }
         }
     }
 }
@@ -1635,6 +1824,7 @@ impl tokio::io::AsyncWrite for HopStream {
         match &mut *self {
             HopStream::Tcp(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
             HopStream::Channel(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+            HopStream::Proxy { stream, .. } => std::pin::Pin::new(stream).poll_write(cx, buf),
         }
     }
 
@@ -1645,6 +1835,7 @@ impl tokio::io::AsyncWrite for HopStream {
         match &mut *self {
             HopStream::Tcp(stream) => std::pin::Pin::new(stream).poll_flush(cx),
             HopStream::Channel(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+            HopStream::Proxy { stream, .. } => std::pin::Pin::new(stream).poll_flush(cx),
         }
     }
 
@@ -1655,6 +1846,7 @@ impl tokio::io::AsyncWrite for HopStream {
         match &mut *self {
             HopStream::Tcp(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
             HopStream::Channel(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+            HopStream::Proxy { stream, .. } => std::pin::Pin::new(stream).poll_shutdown(cx),
         }
     }
 }
@@ -1662,6 +1854,240 @@ impl tokio::io::AsyncWrite for HopStream {
 /// 單跳認證（none probe -> publickey 外包簽名 -> password ->
 /// keyboard-interactive）。每跳獨立認證與 host key 驗證，回呼以
 /// 該跳 hostname/username 區分（cbssh jump chain 同形狀）。
+// ---------------------------------------------------------------------------
+// Proxy egress (批六 PROXY_SOCKS / PROXY_HTTP): hand-written SOCKS5 and
+// HTTP CONNECT clients. First hop only; the target hostname is handed
+// to the proxy for resolution (SOCKS5 domain ATYP / CONNECT authority),
+// never resolved locally. ip_version filters the proxy's own addresses.
+// ---------------------------------------------------------------------------
+
+const PROXY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// SOCKS5 client handshake (RFC 1928 + RFC 1929 username/password):
+/// CONNECT to host:port. Domain targets stay domains; IP literals use
+/// their ATYP. Reply bound address is consumed exactly, so no leftover.
+async fn socks5_connect(
+    stream: &mut tokio::net::TcpStream,
+    username: &str,
+    password: &str,
+    host: &str,
+    port: u16,
+) -> Result<(), BoxError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let use_auth = !username.is_empty();
+    let greeting: &[u8] = if use_auth {
+        &[0x05, 0x02, 0x00, 0x02]
+    } else {
+        &[0x05, 0x01, 0x00]
+    };
+    stream.write_all(greeting).await?;
+    let mut method = [0u8; 2];
+    stream.read_exact(&mut method).await?;
+    if method[0] != 0x05 {
+        return Err(format!("socks5 proxy bad version {}", method[0]).into());
+    }
+    match method[1] {
+        0x00 => {}
+        0x02 if use_auth => {
+            if username.len() > 255 || password.len() > 255 {
+                return Err("socks5 proxy username/password too long".into());
+            }
+            let mut auth = vec![0x01, username.len() as u8];
+            auth.extend_from_slice(username.as_bytes());
+            auth.push(password.len() as u8);
+            auth.extend_from_slice(password.as_bytes());
+            stream.write_all(&auth).await?;
+            let mut reply = [0u8; 2];
+            stream.read_exact(&mut reply).await?;
+            if reply[1] != 0x00 {
+                return Err("socks5 proxy username/password rejected".into());
+            }
+        }
+        0xFF => return Err("socks5 proxy: no acceptable authentication method".into()),
+        other => {
+            return Err(format!("socks5 proxy selected unsupported method {other}").into());
+        }
+    }
+    let mut request = vec![0x05, 0x01, 0x00];
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        request.push(0x01);
+        request.extend_from_slice(&ip.octets());
+    } else if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        request.push(0x04);
+        request.extend_from_slice(&ip.octets());
+    } else {
+        if host.len() > 255 {
+            return Err("socks5 proxy target hostname too long".into());
+        }
+        request.push(0x03);
+        request.push(host.len() as u8);
+        request.extend_from_slice(host.as_bytes());
+    }
+    request.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&request).await?;
+    stream.flush().await?;
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header).await?;
+    if header[0] != 0x05 {
+        return Err(format!("socks5 proxy bad reply version {}", header[0]).into());
+    }
+    // Consume the bound address before judging REP, so a failure reply
+    // is fully read (same RST lesson as the SOCKS5 server side).
+    match header[3] {
+        0x01 => {
+            let mut addr = [0u8; 6];
+            stream.read_exact(&mut addr).await?;
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            stream.read_exact(&mut len).await?;
+            let mut addr = vec![0u8; len[0] as usize + 2];
+            stream.read_exact(&mut addr).await?;
+        }
+        0x04 => {
+            let mut addr = [0u8; 18];
+            stream.read_exact(&mut addr).await?;
+        }
+        atyp => {
+            return Err(format!("socks5 proxy reply address type {atyp} not supported").into());
+        }
+    }
+    if header[1] != 0x00 {
+        return Err(format!(
+            "socks5 proxy CONNECT {host}:{port} refused (REP={})",
+            header[1]
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// HTTP CONNECT client handshake: authority-form target, optional
+/// Basic Proxy-Authorization. Returns bytes read past the header block
+/// (the SSH banner may share the segment) as leftover for HopStream.
+async fn http_connect(
+    stream: &mut tokio::net::TcpStream,
+    username: &str,
+    password: &str,
+    host: &str,
+    port: u16,
+) -> Result<Vec<u8>, BoxError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // IPv6 literal authority needs brackets.
+    let authority = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let mut request = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n"
+    );
+    if !username.is_empty() {
+        let credentials = format!("{username}:{password}");
+        request.push_str(&format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            base64_padded(credentials.as_bytes())
+        ));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).await?;
+    stream.flush().await?;
+    // Read until the header terminator, capping the header block.
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        if let Some(pos) = buffer
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            break pos + 4;
+        }
+        if buffer.len() > 64 * 1024 {
+            return Err("http proxy CONNECT response headers too large".into());
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err("http proxy CONNECT closed before response headers".into());
+        }
+        buffer.extend_from_slice(&chunk[..n]);
+    };
+    let headers = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+    let status_line = headers.lines().next().unwrap_or_default();
+    let status: u32 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| format!("http proxy CONNECT bad status line: {status_line:?}"))?;
+    if status != 200 {
+        return Err(format!(
+            "http proxy CONNECT {authority} refused (status {status})"
+        )
+        .into());
+    }
+    Ok(buffer[header_end..].to_vec())
+}
+
+/// Standard base64 with padding (Proxy-Authorization Basic).
+fn base64_padded(data: &[u8]) -> String {
+    let mut out = base64_nopad(data);
+    while out.len() % 4 != 0 {
+        out.push('=');
+    }
+    out
+}
+
+/// Connect the first hop through the configured proxy (批六).
+/// ip_version filters the proxy's addresses; the target is resolved
+/// by the proxy.
+async fn connect_via_proxy(
+    params: &ConnectParams,
+    host: &str,
+    port: u16,
+) -> Result<HopStream, BoxError> {
+    if params.proxy_host.is_empty() {
+        return Err("proxy host is empty".into());
+    }
+    if !(1..=65535).contains(&params.proxy_port) {
+        return Err(format!("proxy port out of range: {}", params.proxy_port).into());
+    }
+    let mut stream = connect_tcp(&params.proxy_host, params.proxy_port as u16, params.ip_version)
+        .await
+        .map_err(|e| format!("proxy connect {}:{} failed: {e}", params.proxy_host, params.proxy_port))?;
+    let handshake = async {
+        match params.proxy_kind {
+            1 => {
+                socks5_connect(
+                    &mut stream,
+                    &params.proxy_username,
+                    &params.proxy_password,
+                    host,
+                    port,
+                )
+                .await?;
+                Ok::<Vec<u8>, BoxError>(Vec::new())
+            }
+            2 => {
+                http_connect(
+                    &mut stream,
+                    &params.proxy_username,
+                    &params.proxy_password,
+                    host,
+                    port,
+                )
+                .await
+            }
+            other => Err(format!("unknown proxy kind {other}").into()),
+        }
+    };
+    let leftover = tokio::time::timeout(PROXY_HANDSHAKE_TIMEOUT, handshake)
+        .await
+        .map_err(|_| -> BoxError { "proxy handshake timed out".into() })??;
+    Ok(HopStream::Proxy {
+        stream,
+        leftover: leftover.into(),
+    })
+}
+
 /// 連外部 ssh-agent（批四 AUTH_EXTERNAL_AGENT）：unix 走 UDS
 /// （socket 空 = SSH_AUTH_SOCK），Windows 走 named pipe（socket
 /// 非空）或 Pageant（socket 空）。Android/iOS 同為 unix cfg 能編，
@@ -1820,6 +2246,15 @@ async fn authenticate_hop(
             ) else {
                 continue;
             };
+            // 批六誠實標示：FIDO2 sk- / PIV 金鑰需實體金鑰流程
+            // （sk flags/counter、PIV 簽名格式），russh 側簽名外包
+            // 形狀不含，明確跳過並記入錯誤詳情，不假裝嘗試。
+            if kind == "FIDO2_SK" || kind == "PIV" {
+                auth_detail.push(format!(
+                    "{kind} key {id} not supported by russh engine (needs hardware key flow)"
+                ));
+                continue;
+            }
             let openssh = format!("{algo} {blob}");
             let mut signer = CallbackSigner {
                 callbacks: callbacks.clone(),
@@ -2012,6 +2447,8 @@ async fn connect_async(
         russh::Channel<client::Msg>,
         RemoteRoutes,
         AgentProviderSlot,
+        X11Slot,
+        StreamLocalRoutes,
     ),
     BoxError,
 > {
@@ -2035,7 +2472,16 @@ async fn connect_async(
 
     for (index, hop) in hops.iter().enumerate() {
         let is_final = index + 1 == total;
-        let hop_result: Result<(client::Handle<Handler>, RemoteRoutes, AgentProviderSlot), BoxError> = async {
+        let hop_result: Result<
+            (
+                client::Handle<Handler>,
+                RemoteRoutes,
+                AgentProviderSlot,
+                X11Slot,
+                StreamLocalRoutes,
+            ),
+            BoxError,
+        > = async {
             // russh 0.67 起 Config 為 non-exhaustive，不可用 struct expression。
             let mut config = client::Config::default();
             config.inactivity_timeout = None;
@@ -2046,12 +2492,16 @@ async fn connect_async(
             apply_connect_options(&mut config, params)?;
             let remote_routes: RemoteRoutes = Arc::new(Mutex::new(Vec::new()));
             let agent_provider: AgentProviderSlot = Arc::new(Mutex::new(None));
+            let x11: X11Slot = Arc::new(Mutex::new(None));
+            let streamlocal_routes: StreamLocalRoutes = Arc::new(Mutex::new(Vec::new()));
             let handler = Handler {
                 callbacks: callbacks.clone(),
                 hostname: hop.host.clone(),
                 port: hop.port,
                 remote_routes: remote_routes.clone(),
                 agent_provider: agent_provider.clone(),
+                x11: x11.clone(),
+                streamlocal_routes: streamlocal_routes.clone(),
                 announced_host_keys: Arc::new(Mutex::new(Vec::new())),
                 host_key_is_certificate: false,
             };
@@ -2059,7 +2509,12 @@ async fn connect_async(
                 None => {
                     // 第一跳：自行解析+篩位址族後 connect_stream；
                     // host key 驗證仍用原始 hostname（handler 內）。
-                    HopStream::Tcp(connect_tcp(&hop.host, hop.port, params.ip_version).await?)
+                    // 批六 proxy 只套第一跳，目標交 proxy 解析。
+                    if params.proxy_kind != 0 {
+                        connect_via_proxy(params, &hop.host, hop.port).await?
+                    } else {
+                        HopStream::Tcp(connect_tcp(&hop.host, hop.port, params.ip_version).await?)
+                    }
                 }
                 Some(prev_handle) => {
                     let channel = prev_handle
@@ -2081,11 +2536,17 @@ async fn connect_async(
             };
             let mut session = client::connect_stream(Arc::new(config), stream, handler).await?;
             authenticate_hop(&mut session, hop, &callbacks, params).await?;
-            Ok((session, remote_routes, agent_provider))
+            Ok((
+                session,
+                remote_routes,
+                agent_provider,
+                x11,
+                streamlocal_routes,
+            ))
         }
         .await;
 
-        let (session, remote_routes, agent_provider) = match hop_result {
+        let (session, remote_routes, agent_provider, x11, streamlocal_routes) = match hop_result {
             Ok(pair) => pair,
             Err(e) => {
                 if total > 1 {
@@ -2133,7 +2594,15 @@ async fn connect_async(
                     return Err(e);
                 }
             };
-            return Ok((session, jump_handles, channel, remote_routes, agent_provider));
+            return Ok((
+                session,
+                jump_handles,
+                channel,
+                remote_routes,
+                agent_provider,
+                x11,
+                streamlocal_routes,
+            ));
         }
 
         let handle = Arc::new(session);
@@ -2187,6 +2656,11 @@ pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_connect(
     host_key_certificates: jboolean,
     external_agent: jboolean,
     external_agent_socket: JString,
+    proxy_kind: jint,
+    proxy_host: JString,
+    proxy_port: jint,
+    proxy_username: JString,
+    proxy_password: JString,
     callbacks_obj: JObject,
 ) -> jlong {
     let jump_hosts = match parse_jump_hosts(&jstring(&mut env, &jump_hosts)) {
@@ -2220,6 +2694,11 @@ pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_connect(
         host_key_certificates: host_key_certificates != 0,
         external_agent: external_agent != 0,
         external_agent_socket: jstring(&mut env, &external_agent_socket),
+        proxy_kind,
+        proxy_host: jstring(&mut env, &proxy_host),
+        proxy_port,
+        proxy_username: jstring(&mut env, &proxy_username),
+        proxy_password: jstring(&mut env, &proxy_password),
     };
     let vm = match env.get_java_vm() {
         Ok(vm) => vm,
@@ -2338,7 +2817,8 @@ fn start_session(params: &ConnectParams, callbacks: Arc<dyn Callbacks>) -> Resul
         .build()
         .map_err(|e| format!("tokio runtime failed: {e}"))?;
 
-    let (handle, jump_handles, channel, remote_routes, agent_provider) = runtime
+    let (handle, jump_handles, channel, remote_routes, agent_provider, x11, streamlocal_routes) =
+        runtime
         .block_on(connect_async(params, callbacks.clone()))
         .map_err(|e| format!("russh connect failed: {e}"))?;
 
@@ -2370,6 +2850,8 @@ fn start_session(params: &ConnectParams, callbacks: Arc<dyn Callbacks>) -> Resul
         queue,
         remote_routes,
         agent_provider,
+        x11,
+        streamlocal_routes,
         main_writer,
         main_pending,
         main_request_lock: tokio::sync::Mutex::new(()),
@@ -2410,6 +2892,8 @@ fn session_close(handle: i64) {
     if let Some(session) = session {
         session.remote_routes.lock().unwrap().clear();
         *session.agent_provider.lock().unwrap() = None;
+        *session.x11.lock().unwrap() = None;
+        session.streamlocal_routes.lock().unwrap().clear();
         // Drop the runtime off the calling thread; shutdown may block.
         std::thread::spawn(move || {
             let (ack_tx, ack_rx) = oneshot::channel::<()>();
@@ -2473,6 +2957,286 @@ fn request_agent_forwarding(
     });
     if result.is_err() {
         *session.agent_provider.lock().unwrap() = None;
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// X11 forwarding (批六): x11-req on the main channel + relay of
+// server-opened x11 channels to the local X server.
+// ---------------------------------------------------------------------------
+
+/// Parse an X display string: ":0", ":0.1", "host:0", "host:0.1",
+/// "unix/:0", "hostname/unix:0". Returns (host, display, screen);
+/// host None = local. Empty display falls back to $DISPLAY.
+fn parse_display(display: &str) -> Result<(Option<String>, u32, u32), String> {
+    let display = if display.is_empty() {
+        std::env::var("DISPLAY").map_err(|_| {
+            "russh X11 forwarding: no display given and DISPLAY is not set".to_string()
+        })?
+    } else {
+        display.to_string()
+    };
+    let (host_part, rest) = match display.rsplit_once(':') {
+        Some((host, rest)) => (host, rest),
+        None => {
+            return Err(format!(
+                "russh X11 forwarding: display {display:?} has no ':' (expected [host]:display[.screen])"
+            ));
+        }
+    };
+    let (display_number, screen) = match rest.split_once('.') {
+        Some((number, screen)) => (
+            number
+                .parse::<u32>()
+                .map_err(|_| format!("russh X11 forwarding: bad display number in {display:?}"))?,
+            screen
+                .parse::<u32>()
+                .map_err(|_| format!("russh X11 forwarding: bad screen number in {display:?}"))?,
+        ),
+        None => (
+            rest.parse::<u32>()
+                .map_err(|_| format!("russh X11 forwarding: bad display number in {display:?}"))?,
+            0,
+        ),
+    };
+    // "unix" / "hostname/unix" / "" / "localhost" are local displays.
+    let host = match host_part.trim_end_matches('/') {
+        "" | "unix" | "localhost" => None,
+        other if other.ends_with("/unix") => None,
+        other => Some(other.to_string()),
+    };
+    Ok((host, display_number, screen))
+}
+
+fn hex_decode(input: &str) -> Option<Vec<u8>> {
+    if input.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(input.len() / 2);
+    for pair in bytes.chunks(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push((hi * 16 + lo) as u8);
+    }
+    Some(out)
+}
+
+fn hex_encode(data: &[u8]) -> String {
+    data.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Connect to the local X server for an X11 target: local displays
+/// try the unix socket first, then TCP loopback 6000+display (the
+/// Windows X server shape); remote hosts use TCP only. Returns a
+/// boxed stream so both transports share the relay.
+async fn connect_x_server(
+    target: &X11Target,
+) -> Result<Box<dyn AsyncReadWriteUnpin>, String> {
+    let tcp_port = 6000u32
+        .checked_add(target.display_number)
+        .filter(|port| *port <= 65535)
+        .ok_or_else(|| format!("x11 display {} out of range", target.display_number))?
+        as u16;
+    match &target.display_host {
+        None => {
+            #[cfg(unix)]
+            {
+                let socket_path = format!("/tmp/.X11-unix/X{}", target.display_number);
+                if let Ok(stream) = tokio::net::UnixStream::connect(&socket_path).await {
+                    return Ok(Box::new(stream));
+                }
+            }
+            tokio::net::TcpStream::connect(("127.0.0.1", tcp_port))
+                .await
+                .map(|stream| Box::new(stream) as Box<dyn AsyncReadWriteUnpin>)
+                .map_err(|e| format!("connect X server 127.0.0.1:{tcp_port} failed: {e}"))
+        }
+        Some(host) => tokio::net::TcpStream::connect((host.as_str(), tcp_port))
+            .await
+            .map(|stream| Box::new(stream) as Box<dyn AsyncReadWriteUnpin>)
+            .map_err(|e| format!("connect X server {host}:{tcp_port} failed: {e}")),
+    }
+}
+
+/// Swap the fake cookie for the real one in an X11 setup packet
+/// (client -> X server first packet): byte order, protocol version,
+/// auth name + auth data, each padded to 4 bytes. Only swaps when
+/// the packet parses as MIT-MAGIC-COOKIE-1 carrying our fake cookie;
+/// anything else passes through unchanged. Returns None when more
+/// bytes are needed to decide.
+fn swap_x11_cookie(packet: &[u8], fake: &[u8], real: &[u8]) -> Option<Vec<u8>> {
+    if packet.len() < 12 {
+        return None;
+    }
+    let little_endian = match packet[0] {
+        0x6c => true,  // 'l'
+        0x42 => false, // 'B'
+        _ => return Some(packet.to_vec()),
+    };
+    let read_u16 = |offset: usize| -> u16 {
+        let bytes = [packet[offset], packet[offset + 1]];
+        if little_endian {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        }
+    };
+    let name_len = read_u16(6) as usize;
+    let data_len = read_u16(8) as usize;
+    let padded = |len: usize| (len + 3) & !3;
+    let total = 12 + padded(name_len) + padded(data_len);
+    if packet.len() < total {
+        return None;
+    }
+    let name = &packet[12..12 + name_len];
+    let data_start = 12 + padded(name_len);
+    let data = &packet[data_start..data_start + data_len];
+    if name != b"MIT-MAGIC-COOKIE-1" || data != fake || real.len() != data_len {
+        return Some(packet.to_vec());
+    }
+    let mut out = packet.to_vec();
+    out[data_start..data_start + data_len].copy_from_slice(real);
+    Some(out)
+}
+
+/// Relay one x11 channel to the local X server. With a real cookie,
+/// the first client packet gets the fake->real swap; without one
+/// this is a plain bidirectional copy.
+async fn relay_x11(
+    channel_stream: russh::ChannelStream<client::Msg>,
+    x_stream: Box<dyn AsyncReadWriteUnpin>,
+    target: X11Target,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (Some(fake), Some(real)) = (
+        hex_decode(&target.fake_cookie),
+        target.real_cookie.as_deref().and_then(hex_decode),
+    ) else {
+        let mut channel_stream = channel_stream;
+        let mut x_stream = x_stream;
+        let _ = tokio::io::copy_bidirectional(&mut channel_stream, &mut x_stream).await;
+        return;
+    };
+    let (mut channel_read, mut channel_write) = tokio::io::split(channel_stream);
+    let (mut x_read, mut x_write) = tokio::io::split(x_stream);
+    let to_channel = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut x_read, &mut channel_write).await;
+        let _ = channel_write.shutdown().await;
+    });
+    // Buffer until the setup packet is complete (or EOF / cap), swap,
+    // then stream the rest.
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match swap_x11_cookie(&buffer, &fake, &real) {
+            Some(swapped) => {
+                if x_write.write_all(&swapped).await.is_err() {
+                    break;
+                }
+                let _ = tokio::io::copy(&mut channel_read, &mut x_write).await;
+                break;
+            }
+            None => {
+                if buffer.len() > 64 * 1024 {
+                    // Not a plausible setup packet; pass through.
+                    if x_write.write_all(&buffer).await.is_err() {
+                        break;
+                    }
+                    let _ = tokio::io::copy(&mut channel_read, &mut x_write).await;
+                    break;
+                }
+                match channel_read.read(&mut chunk).await {
+                    Ok(0) => {
+                        let _ = x_write.write_all(&buffer).await;
+                        break;
+                    }
+                    Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    let _ = x_write.shutdown().await;
+    to_channel.abort();
+}
+
+/// X11 forwarding (批六): install the target, then send x11-req on
+/// the main shell channel and block until the server replies (same
+/// pending-reply correlation as agent forwarding). The fake cookie
+/// is generated here; `auth_cookie` is the real local cookie (hex,
+/// 16 bytes) or "" for no swap. `display` "" = $DISPLAY. Blocks the
+/// calling thread; must not be called from a tokio worker.
+fn request_x11(
+    session_id: i64,
+    single_connection: bool,
+    display: &str,
+    auth_cookie: &str,
+) -> Result<(), String> {
+    let session = get_session(session_id)
+        .ok_or_else(|| format!("russh session {session_id} not found (closed?)"))?;
+    let (display_host, display_number, screen) = parse_display(display)?;
+    let real_cookie = if auth_cookie.is_empty() {
+        None
+    } else {
+        match hex_decode(auth_cookie) {
+            Some(bytes) if bytes.len() == 16 => Some(auth_cookie.to_ascii_lowercase()),
+            _ => {
+                return Err(
+                    "russh X11 forwarding: auth cookie must be 32 hex characters (16 bytes)"
+                        .into(),
+                );
+            }
+        }
+    };
+    let mut fake_bytes = [0u8; 16];
+    {
+        use rand::Rng;
+        rand::rng().fill_bytes(&mut fake_bytes);
+    }
+    let target = X11Target {
+        display_host,
+        display_number,
+        fake_cookie: hex_encode(&fake_bytes),
+        real_cookie,
+        single_connection,
+    };
+    // Install first so a server opening an x11 channel immediately
+    // after accepting finds the target; cleared again on rejection.
+    *session.x11.lock().unwrap() = Some(target.clone());
+    let result = session.runtime.block_on(async {
+        let _guard = session.main_request_lock.lock().await;
+        let (tx, rx) = oneshot::channel::<bool>();
+        session.main_pending.lock().await.push_back(tx);
+        if let Err(e) = session
+            .main_writer
+            .request_x11(
+                true,
+                single_connection,
+                "MIT-MAGIC-COOKIE-1",
+                target.fake_cookie.clone(),
+                screen,
+            )
+            .await
+        {
+            session.main_pending.lock().await.pop_back();
+            return Err(format!("russh X11 forwarding request send failed: {e}"));
+        }
+        match tokio::time::timeout(CHANNEL_REQUEST_TIMEOUT, rx).await {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => Err("russh X11 forwarding request rejected by server".into()),
+            Ok(Err(_)) => Err(
+                "russh X11 forwarding request failed: channel closed before reply".into(),
+            ),
+            Err(_) => {
+                session.main_pending.lock().await.pop_front();
+                Err("russh X11 forwarding request timed out waiting for server reply".into())
+            }
+        }
+    });
+    if result.is_err() {
+        *session.x11.lock().unwrap() = None;
     }
     result
 }
@@ -2815,6 +3579,16 @@ enum ForwardKind {
     Listener(tokio::task::AbortHandle),
     /// Remote: bind address as requested (for cancel-tcpip-forward).
     Remote { bind_address: String },
+    /// Unix local (批六): listener task + socket file we created
+    /// (removed on close; never an existing file -- bind fails
+    /// first if the path is taken).
+    UnixLocal {
+        abort: tokio::task::AbortHandle,
+        socket_path: String,
+    },
+    /// Unix remote (批六): remote socket path (for
+    /// cancel-streamlocal-forward + route removal).
+    UnixRemote { remote_path: String },
 }
 
 struct ForwardState {
@@ -2851,8 +3625,13 @@ fn stop_session_forwards(session_id: i64) {
         .collect();
     for id in ids {
         if let Some(forward) = table.remove(&id) {
-            if let ForwardKind::Listener(abort) = &forward.kind {
-                abort.abort();
+            match &forward.kind {
+                ForwardKind::Listener(abort) => abort.abort(),
+                ForwardKind::UnixLocal { abort, socket_path } => {
+                    abort.abort();
+                    let _ = std::fs::remove_file(socket_path);
+                }
+                _ => {}
             }
         }
     }
@@ -2864,6 +3643,28 @@ fn forward_close(forward_id: i64) {
     };
     match &forward.kind {
         ForwardKind::Listener(abort) => abort.abort(),
+        ForwardKind::UnixLocal { abort, socket_path } => {
+            abort.abort();
+            let _ = std::fs::remove_file(socket_path);
+        }
+        ForwardKind::UnixRemote { remote_path } => {
+            if let Some(session) = get_session(forward.session_id) {
+                session
+                    .streamlocal_routes
+                    .lock()
+                    .unwrap()
+                    .retain(|route| route.remote_path != *remote_path);
+                let handle = session.handle.clone();
+                let remote_path = remote_path.clone();
+                session.runtime.spawn(async move {
+                    let _ = tokio::time::timeout(
+                        CHANNEL_REQUEST_TIMEOUT,
+                        handle.cancel_streamlocal_forward(remote_path),
+                    )
+                    .await;
+                });
+            }
+        }
         ForwardKind::Remote { bind_address } => {
             if let Some(session) = get_session(forward.session_id) {
                 // Remove the route first so new forwarded channels are
@@ -3291,6 +4092,178 @@ fn forward_dynamic(
         ForwardKind::Listener(task.abort_handle()),
     );
     Ok((id, bound_port))
+}
+
+/// Validate a Unix socket path for forwarding (批六): filesystem
+/// path only (abstract sockets are not supported), length capped by
+/// sockaddr_un (108 bytes incl. NUL on Linux, 104 on macOS/BSD).
+fn validate_unix_socket_path(path: &str, role: &str) -> Result<(), String> {
+    if path.is_empty() {
+        return Err(format!("russh unix forward {role} socket path is empty"));
+    }
+    if path.starts_with('@') {
+        return Err(format!(
+            "russh unix forward {role} abstract socket path {path:?} is not supported (filesystem path only)"
+        ));
+    }
+    if path.len() >= 104 {
+        return Err(format!(
+            "russh unix forward {role} socket path too long ({} >= 104): {path:?}",
+            path.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Local Unix socket forwarding (批六): listen on `local_path`,
+/// relay each connection to a direct-streamlocal channel for
+/// `remote_path`. Bound port is 0 (no port); the Kotlin handle
+/// carries the paths. Unix only.
+fn forward_unix_local(
+    session_id: i64,
+    local_path: &str,
+    remote_path: &str,
+) -> Result<(i64, u32), String> {
+    validate_unix_socket_path(local_path, "local")?;
+    validate_unix_socket_path(remote_path, "remote")?;
+    let session = get_session(session_id)
+        .ok_or_else(|| format!("russh session {session_id} not found (closed?)"))?;
+    #[cfg(unix)]
+    {
+        // Bind fails if the path exists: never unlink someone
+        // else's socket to steal the path.
+        let listener = session
+            .runtime
+            .block_on(async { tokio::net::UnixListener::bind(local_path) })
+            .map_err(|e| format!("russh unix local forward bind {local_path} failed: {e}"))?;
+        let handle = session.handle.clone();
+        let remote_path_owned = remote_path.to_string();
+        let task = session.runtime.spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((mut stream, _addr)) => {
+                        let handle = handle.clone();
+                        let remote_path = remote_path_owned.clone();
+                        tokio::spawn(async move {
+                            match handle.channel_open_direct_streamlocal(remote_path.clone()).await {
+                                Ok(channel) => {
+                                    let mut channel_stream = channel.into_stream();
+                                    let _ = tokio::io::copy_bidirectional(
+                                        &mut stream,
+                                        &mut channel_stream,
+                                    )
+                                    .await;
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "russh-ffi: direct-streamlocal to {remote_path} failed: {e}"
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!("russh-ffi: unix local forward accept failed: {e}");
+                        break;
+                    }
+                }
+            }
+        });
+        let id = register_forward(
+            session_id,
+            0,
+            ForwardKind::UnixLocal {
+                abort: task.abort_handle(),
+                socket_path: local_path.to_string(),
+            },
+        );
+        Ok((id, 0))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = session;
+        Err("russh unix socket forwarding is not supported on Windows (no UDS relay)".into())
+    }
+}
+
+/// Remote Unix socket forwarding (批六): streamlocal-forward
+/// request for `remote_path`; forwarded-streamlocal channels relay
+/// to the local Unix socket at `local_path` (Handler route table).
+/// Unix only (the local dest needs UDS connect).
+fn forward_unix_remote(
+    session_id: i64,
+    remote_path: &str,
+    local_path: &str,
+) -> Result<(i64, u32), String> {
+    validate_unix_socket_path(remote_path, "remote")?;
+    validate_unix_socket_path(local_path, "local")?;
+    let session = get_session(session_id)
+        .ok_or_else(|| format!("russh session {session_id} not found (closed?)"))?;
+    #[cfg(unix)]
+    {
+        if session
+            .streamlocal_routes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|route| route.remote_path == remote_path)
+        {
+            return Err(format!(
+                "russh unix remote forward {remote_path} already forwarded on this session"
+            ));
+        }
+        // Route first, so a forwarded channel arriving immediately
+        // after success finds it; removed again on rejection.
+        session.streamlocal_routes.lock().unwrap().push(StreamLocalRoute {
+            remote_path: remote_path.to_string(),
+            local_path: local_path.to_string(),
+        });
+        let handle = session.handle.clone();
+        let remote_owned = remote_path.to_string();
+        let reply = session.runtime.block_on(async move {
+            tokio::time::timeout(
+                CHANNEL_REQUEST_TIMEOUT,
+                handle.streamlocal_forward(remote_owned),
+            )
+            .await
+        });
+        match reply {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                session
+                    .streamlocal_routes
+                    .lock()
+                    .unwrap()
+                    .retain(|route| route.remote_path != remote_path);
+                return Err(format!(
+                    "russh unix remote forward {remote_path} rejected by server: {e}"
+                ));
+            }
+            Err(_) => {
+                session
+                    .streamlocal_routes
+                    .lock()
+                    .unwrap()
+                    .retain(|route| route.remote_path != remote_path);
+                return Err(format!(
+                    "russh unix remote forward {remote_path} timed out waiting for server reply"
+                ));
+            }
+        }
+        let id = register_forward(
+            session_id,
+            0,
+            ForwardKind::UnixRemote {
+                remote_path: remote_path.to_string(),
+            },
+        );
+        Ok((id, 0))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = session;
+        Err("russh unix socket forwarding is not supported on Windows (no UDS relay)".into())
+    }
 }
 
 #[cfg(feature = "jni")]
@@ -4069,6 +5042,58 @@ pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_requestAgent
     }
 }
 
+/// X11 forwarding (批六) JNI: blocks until the server replies to
+/// x11-req; rejection throws. display "" = $DISPLAY, auth_cookie ""
+/// = no cookie swap.
+#[cfg(feature = "jni")]
+#[no_mangle]
+pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_requestX11(
+    mut env: JNIEnv,
+    _this: JObject,
+    handle: jlong,
+    single_connection: jboolean,
+    display: JString,
+    auth_cookie: JString,
+) {
+    let display = jstring(&mut env, &display);
+    let auth_cookie = jstring(&mut env, &auth_cookie);
+    if let Err(e) = request_x11(handle, single_connection != 0, &display, &auth_cookie) {
+        throw(&mut env, &e);
+    }
+}
+
+/// Unix socket forwarding (批六) JNI: returns long[]{forwardId, 0};
+/// failures throw RuntimeException.
+#[cfg(feature = "jni")]
+#[no_mangle]
+pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_forwardUnixLocal(
+    mut env: JNIEnv,
+    _this: JObject,
+    handle: jlong,
+    local_path: JString,
+    remote_path: JString,
+) -> jni::sys::jlongArray {
+    let local_path = jstring(&mut env, &local_path);
+    let remote_path = jstring(&mut env, &remote_path);
+    let result = forward_unix_local(handle, &local_path, &remote_path);
+    jni_forward_result(&mut env, result)
+}
+
+#[cfg(feature = "jni")]
+#[no_mangle]
+pub extern "system" fn Java_idv_neo_communication_russh_RusshNative_forwardUnixRemote(
+    mut env: JNIEnv,
+    _this: JObject,
+    handle: jlong,
+    remote_path: JString,
+    local_path: JString,
+) -> jni::sys::jlongArray {
+    let remote_path = jstring(&mut env, &remote_path);
+    let local_path = jstring(&mut env, &local_path);
+    let result = forward_unix_remote(handle, &remote_path, &local_path);
+    jni_forward_result(&mut env, result)
+}
+
 /// SFTP (批五) JNI: openSftp returns long[]{sftpId, protocolVersion};
 /// sftpRequest takes/returns codec payloads (Kotlin RusshSftpCodec).
 /// Failures throw RuntimeException with the SFTP_STATUS/PROTOCOL/IO
@@ -4538,6 +5563,11 @@ pub unsafe extern "C" fn cb_russh_connect(
     host_key_certificates: i32,
     external_agent: i32,
     external_agent_socket: *const c_char,
+    proxy_kind: i32,
+    proxy_host: *const c_char,
+    proxy_port: i32,
+    proxy_username: *const c_char,
+    proxy_password: *const c_char,
     callbacks: *const CbRusshCallbacks,
     user: *mut c_void,
     err_buf: *mut c_char,
@@ -4573,6 +5603,11 @@ pub unsafe extern "C" fn cb_russh_connect(
         host_key_certificates: host_key_certificates != 0,
         external_agent: external_agent != 0,
         external_agent_socket: c_string(external_agent_socket),
+        proxy_kind,
+        proxy_host: c_string(proxy_host),
+        proxy_port,
+        proxy_username: c_string(proxy_username),
+        proxy_password: c_string(proxy_password),
     };
     if callbacks.is_null() {
         write_err(err_buf, err_cap, "cb_russh_connect: callbacks is null");
@@ -5023,6 +6058,77 @@ pub unsafe extern "C" fn cb_russh_request_agent_forwarding(
     }
 }
 
+/// X11 forwarding (批六) C ABI: send x11-req on the main channel,
+/// blocking until the server replies. Success returns 0; failure
+/// returns -1 + err_buf. display "" = $DISPLAY (unset on iOS, and
+/// the Kotlin layer gates X11 to Desktop), auth_cookie "" = no swap.
+///
+/// # Safety
+/// All pointers must follow include/cb_russh.h.
+#[no_mangle]
+pub unsafe extern "C" fn cb_russh_request_x11(
+    handle: i64,
+    single_connection: i32,
+    display: *const c_char,
+    auth_cookie: *const c_char,
+    err_buf: *mut c_char,
+    err_cap: i32,
+) -> i32 {
+    match request_x11(
+        handle,
+        single_connection != 0,
+        &c_string(display),
+        &c_string(auth_cookie),
+    ) {
+        Ok(()) => 0,
+        Err(e) => {
+            write_err(err_buf, err_cap, &e);
+            -1
+        }
+    }
+}
+
+/// Unix socket forwarding (批六) C ABI: success returns forward id
+/// (>0), failure -1 + err_buf. Close via cb_russh_forward_close.
+///
+/// # Safety
+/// All pointers must follow include/cb_russh.h.
+#[no_mangle]
+pub unsafe extern "C" fn cb_russh_forward_unix_local(
+    handle: i64,
+    local_path: *const c_char,
+    remote_path: *const c_char,
+    err_buf: *mut c_char,
+    err_cap: i32,
+) -> i64 {
+    match forward_unix_local(handle, &c_string(local_path), &c_string(remote_path)) {
+        Ok((id, _)) => id,
+        Err(e) => {
+            write_err(err_buf, err_cap, &e);
+            -1
+        }
+    }
+}
+
+/// # Safety
+/// All pointers must follow include/cb_russh.h.
+#[no_mangle]
+pub unsafe extern "C" fn cb_russh_forward_unix_remote(
+    handle: i64,
+    remote_path: *const c_char,
+    local_path: *const c_char,
+    err_buf: *mut c_char,
+    err_cap: i32,
+) -> i64 {
+    match forward_unix_remote(handle, &c_string(remote_path), &c_string(local_path)) {
+        Ok((id, _)) => id,
+        Err(e) => {
+            write_err(err_buf, err_cap, &e);
+            -1
+        }
+    }
+}
+
 /// SFTP (批五) C ABI: see include/cb_russh.h. Response payload is
 /// Rust-allocated; the caller releases it with
 /// cb_russh_sftp_free_buffer(ptr, len) passing the exact length.
@@ -5136,6 +6242,11 @@ mod tests {
             host_key_certificates: false,
             external_agent: false,
             external_agent_socket: String::new(),
+            proxy_kind: 0,
+            proxy_host: String::new(),
+            proxy_port: 0,
+            proxy_username: String::new(),
+            proxy_password: String::new(),
         }
     }
 
@@ -5548,6 +6659,60 @@ mod tests {
             assert_eq!(base64_decode(&base64_nopad(data)).unwrap(), data);
         }
         assert!(base64_decode("not!base64").is_none());
+        assert_eq!(base64_padded(b"user:pass"), "dXNlcjpwYXNz");
+        assert_eq!(base64_padded(b"u:p"), "dTpw");
+    }
+
+    #[test]
+    fn parse_display_shapes() {
+        assert_eq!(parse_display(":0").unwrap(), (None, 0, 0));
+        assert_eq!(parse_display(":10.1").unwrap(), (None, 10, 1));
+        assert_eq!(parse_display("unix/:0").unwrap(), (None, 0, 0));
+        assert_eq!(parse_display("myhost/unix:2").unwrap(), (None, 2, 0));
+        assert_eq!(parse_display("localhost:0").unwrap(), (None, 0, 0));
+        assert_eq!(
+            parse_display("xhost.example:3.0").unwrap(),
+            (Some("xhost.example".into()), 3, 0)
+        );
+        assert!(parse_display("no-colon").is_err());
+        assert!(parse_display(":abc").is_err());
+        assert!(parse_display(":1.x").is_err());
+    }
+
+    #[test]
+    fn swap_x11_cookie_setup_packet() {
+        let fake = [0xaa; 16];
+        let real = [0xbb; 16];
+        // Little-endian setup: 'l', pad, 11.0, name/data lengths.
+        let mut packet = vec![0x6c, 0, 11, 0, 0, 0];
+        packet.extend_from_slice(&18u16.to_le_bytes());
+        packet.extend_from_slice(&16u16.to_le_bytes());
+        packet.extend_from_slice(&0u16.to_le_bytes());
+        packet.extend_from_slice(b"MIT-MAGIC-COOKIE-1");
+        packet.extend_from_slice(&[0, 0]); // pad name to 20
+        packet.extend_from_slice(&fake);
+        packet.extend_from_slice(b"rest");
+        // Incomplete packet: need more bytes.
+        assert!(swap_x11_cookie(&packet[..20], &fake, &real).is_none());
+        let swapped = swap_x11_cookie(&packet, &fake, &real).unwrap();
+        assert_eq!(&swapped[32..48], &real);
+        assert_eq!(&swapped[48..], b"rest");
+        // Wrong fake cookie: pass through unchanged.
+        let other = swap_x11_cookie(&packet, &[0xcc; 16], &real).unwrap();
+        assert_eq!(other, packet);
+        // Not an X setup packet: pass through.
+        assert_eq!(
+            swap_x11_cookie(b"hello-x11-echo", &fake, &real).unwrap(),
+            b"hello-x11-echo"
+        );
+    }
+
+    #[test]
+    fn validate_unix_socket_paths() {
+        assert!(validate_unix_socket_path("/tmp/a.sock", "local").is_ok());
+        assert!(validate_unix_socket_path("", "local").is_err());
+        assert!(validate_unix_socket_path("@abstract", "local").is_err());
+        assert!(validate_unix_socket_path(&"/tmp/".repeat(30), "local").is_err());
     }
 }
 

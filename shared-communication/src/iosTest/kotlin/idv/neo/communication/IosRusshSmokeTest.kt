@@ -203,7 +203,7 @@ class IosRusshSmokeTest {
         )) {
             assertTrue(capability in transport.capabilities, "missing capability $capability")
         }
-        assertEquals(23, transport.capabilities.size, "russh iOS capability count")
+        assertEquals(26, transport.capabilities.size, "russh iOS capability count")
         val received = async {
             val sb = StringBuilder()
             transport.incoming.first { data ->
@@ -245,7 +245,7 @@ class IosRusshSmokeTest {
         println("IOS-RUSSH-BATCH3-OK")
     }
     /**
-     * 批四（cinterop C ABI）：capability 23 項（含批五 SFTP，外部 agent 不在
+     * 批四（cinterop C ABI）：capability 26 項（含批五 SFTP 與批六 unix/proxy，外部 agent/X11 不在
      * iOS 集內、開啟明確拋 UnsupportedSshFeature）；host key
      * certificate 呈現（連 cert server，verifyHostKey 收到 cert
      * algorithm/isCertificate；認證用 dummy 簽名故意失敗——iOS 無
@@ -274,7 +274,30 @@ class IosRusshSmokeTest {
             SshCapability.AUTH_EXTERNAL_AGENT !in probe.capabilities,
             "external agent must not be claimed on iOS",
         )
-        assertEquals(23, probe.capabilities.size, "russh iOS capability count")
+        assertEquals(26, probe.capabilities.size, "russh iOS capability count")
+        // 批六：unix socket/proxy 在 iOS 集內（C ABI 同步）；X11
+        // Desktop 限定、GSSAPI/FIDO2/PIV russh 不假裝。
+        for (capability in listOf(
+            SshCapability.FORWARD_UNIX_SOCKET,
+            SshCapability.PROXY_SOCKS,
+            SshCapability.PROXY_HTTP,
+        )) {
+            assertTrue(capability in probe.capabilities, "missing capability $capability")
+        }
+        for (capability in listOf(
+            SshCapability.X11_FORWARDING,
+            SshCapability.AUTH_GSSAPI,
+            SshCapability.AUTH_FIDO2_SK,
+            SshCapability.AUTH_PIV,
+        )) {
+            assertTrue(capability !in probe.capabilities, "must not claim $capability")
+        }
+        val x11Error = assertFailsWith<UnsupportedSshFeature> {
+            RusshTransport().requestX11()
+        }
+        assertEquals(SshCapability.X11_FORWARDING, x11Error.feature)
+        assertEquals(SshPlatform.IOS, x11Error.platform)
+        println("IOS-RUSSH-BATCH6-OK")
 
         // External agent explicitly unsupported on iOS.
         val extAgentError = assertFailsWith<UnsupportedSshFeature> {

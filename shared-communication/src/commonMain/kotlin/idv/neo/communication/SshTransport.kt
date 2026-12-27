@@ -122,11 +122,30 @@ data class AlgorithmOrder(
     val compression: List<String> = emptyList(),
 )
 
-/** Proxy 設定。兩引擎皆無內建 proxy 握手，實作層自備 transport 時才標 capability。 */
+/**
+ * Proxy 連出設定（批六 PROXY_SOCKS/PROXY_HTTP，兩引擎形狀一致）：
+ * 先連 proxy、握手後才進 SSH。proxy 只套第一跳連線（有 jump 時
+ * 連到第一台 jump host，後續跳走 direct-tcpip）；目標 hostname
+ * 交 proxy 解析（SOCKS5 domain / HTTP CONNECT authority，不在本機
+ * 先解析），ipVersion 只篩 proxy 本身的位址族。
+ * SOCKS5 只做 TCP CONNECT + no-auth / username-password；
+ * HTTP 只做 CONNECT + 可選 Basic Proxy-Authorization。
+ * [password] 只在握手時用，不進 log。
+ */
 sealed interface SshProxy {
     data object None : SshProxy
-    data class Socks5(val host: String, val port: Int, val username: String? = null) : SshProxy
-    data class HttpConnect(val host: String, val port: Int, val username: String? = null) : SshProxy
+    data class Socks5(
+        val host: String,
+        val port: Int,
+        val username: String? = null,
+        val password: String? = null,
+    ) : SshProxy
+    data class HttpConnect(
+        val host: String,
+        val port: Int,
+        val username: String? = null,
+        val password: String? = null,
+    ) : SshProxy
 }
 
 /** Jump host 一跳。每跳認證走同一組 [SshCallbacks]，以 hostname/port 區分。 */
@@ -184,6 +203,15 @@ data class SshConnectionConfig(
      * [externalAgent] 為 false 時忽略。
      */
     val externalAgentSocket: String? = null,
+    /**
+     * GSSAPI（Kerberos，批六查證後誠實標不支援）：russh 本體只有
+     * gssapi-with-mic 協定層 + GssapiAuthenticator trait，平台 GSS
+     * 機制（libgssapi_krb5 / SSPI / JGSS）須呼叫端自備，ffi 未內建；
+     * cbssh sshlib 無 GSSAPI API。兩引擎開啟即拋
+     * [UnsupportedSshFeature]（AUTH_GSSAPI）附原因，不假裝支援。
+     * 欄位保留形狀，之後接平台 GSS 時不改介面。
+     */
+    val gssapi: Boolean = false,
 ) {
     constructor(
         hostname: String,
@@ -411,6 +439,16 @@ interface SshForwarding {
 }
 
 /**
+ * Unix socket forwarding 的 handle（批六 FORWARD_UNIX_SOCKET），
+ * close 後停止轉發；本機方向另移除自己建立的 socket 檔。
+ */
+interface SshUnixForwarding {
+    val localSocketPath: String
+    val remoteSocketPath: String
+    fun close()
+}
+
+/**
  * SSH transport：在 byte-stream 核心上加 SSH 專屬能力。
  *
  * 主 session 的 shell 資料走 [CommunicationTransport.incoming]/[write]；
@@ -462,7 +500,48 @@ interface SshTransport : CommunicationTransport {
         bindPort: Int,
     ): SshForwarding
 
-    suspend fun requestX11(singleConnection: Boolean = false)
+    /**
+     * X11 forwarding（批六，russh Desktop 限定；Android/iOS 無 X
+     * server、cbssh sshlib 無 API，皆拋 [UnsupportedSshFeature]）：
+     * 在主 channel 送 x11-req（MIT-MAGIC-COOKIE-1 + 引擎產生的
+     * fake cookie），server 之後開 x11 channel 時 relay 到本機 X
+     * server。[display] 形如 ":0" / "host:0.0" / "unix/:0"，null =
+     * 環境 DISPLAY；本機 display 先試 Unix socket
+     * /tmp/.X11-unix/X<n>、再 TCP 6000+<n>，遠端 host 走 TCP。
+     * [authCookie] 為本機 X server 的真 cookie（hex）：給了才在
+     * X11 setup 封包把 fake cookie 換成真 cookie；null = 原樣
+     * relay（本機 X 須接受無 auth / fake cookie，否則會拒絕）。
+     * 須在 shell 啟動遠端 X 程式前呼叫；被拒拋例外不假裝成功。
+     */
+    suspend fun requestX11(
+        singleConnection: Boolean = false,
+        display: String? = null,
+        authCookie: String? = null,
+    )
+
+    /**
+     * 本機 Unix socket forwarding（批六）：listen 本機
+     * [localSocketPath]，每條連線開 direct-streamlocal channel 到
+     * server 側 [remoteSocketPath]。路徑須為檔案系統路徑（abstract
+     * socket 不支援）；本機路徑已存在即失敗（不刪既有檔），close
+     * 時移除自己建立的 socket 檔。Windows 無 UDS relay，呼叫拋錯。
+     */
+    suspend fun forwardUnixLocal(
+        localSocketPath: String,
+        remoteSocketPath: String,
+    ): SshUnixForwarding
+
+    /**
+     * 遠端 Unix socket forwarding（批六）：請 server 在
+     * [remoteSocketPath] listen（streamlocal-forward），連線經
+     * forwarded-streamlocal channel relay 到本機 [localSocketPath]。
+     * close 時送 cancel-streamlocal-forward。Windows 同上拋錯。
+     */
+    suspend fun forwardUnixRemote(
+        remoteSocketPath: String,
+        localSocketPath: String,
+    ): SshUnixForwarding
+
     suspend fun requestAgentForwarding(provider: SshAgentProvider)
 
     /**

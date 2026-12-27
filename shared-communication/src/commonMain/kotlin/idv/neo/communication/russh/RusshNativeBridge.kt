@@ -28,6 +28,9 @@ internal interface RusshNativeBridge {
      * （algorithm order 內 cert 名稱亦廣告）；[externalAgent] 以外部
      * ssh-agent 認證（Desktop 限定，[externalAgentSocket] "" =
      * 平台預設 SSH_AUTH_SOCK/Pageant）。
+     *
+     * 批六 proxy 連出：[proxyKind] 0=無、1=SOCKS5、2=HTTP CONNECT；
+     * 只套第一跳、目標交 proxy 解析，[proxyUsername] "" = 不送認證。
      */
     fun connect(
         host: String,
@@ -53,6 +56,11 @@ internal interface RusshNativeBridge {
         hostKeyCertificates: Boolean,
         externalAgent: Boolean,
         externalAgentSocket: String,
+        proxyKind: Int,
+        proxyHost: String,
+        proxyPort: Int,
+        proxyUsername: String,
+        proxyPassword: String,
         callbacks: RusshNativeCallbacks,
     ): Long
 
@@ -133,6 +141,18 @@ internal interface RusshNativeBridge {
      * （provider 槽同時清除）。重複呼叫取代 provider。
      */
     fun requestAgentForwarding(handle: Long, provider: RusshAgentCallbacks)
+
+    // ---- X11 / Unix socket forwarding（批六）----
+    // requestX11 在主 channel 送 x11-req，阻塞到 server 回覆，
+    // 被拒拋例外；display "" = 環境 DISPLAY，authCookie "" = 不換
+    // cookie（真 cookie 32 hex 才換）。forwardUnix* 回傳
+    // longArrayOf(forwardId, 0)，close 共用 forwardClose。
+
+    fun requestX11(handle: Long, singleConnection: Boolean, display: String, authCookie: String)
+
+    fun forwardUnixLocal(handle: Long, localPath: String, remotePath: String): LongArray
+
+    fun forwardUnixRemote(handle: Long, remotePath: String, localPath: String): LongArray
 
     // ---- SFTP（批五）----
     // 三入口 + binary codec（RusshSftpCodec）：openSftp 開 sftp

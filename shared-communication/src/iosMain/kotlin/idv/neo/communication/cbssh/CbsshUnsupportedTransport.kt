@@ -14,6 +14,7 @@ import idv.neo.communication.SftpResult
 import idv.neo.communication.SshForwarding
 import idv.neo.communication.SshPlatform
 import idv.neo.communication.SshTransport
+import idv.neo.communication.SshUnixForwarding
 import idv.neo.communication.TransportState
 import idv.neo.communication.UnsupportedSshFeature
 import kotlinx.coroutines.CompletableDeferred
@@ -95,9 +96,23 @@ class CbsshUnsupportedTransport : SshTransport {
     override suspend fun forwardDynamic(bindAddress: String, bindPort: Int): SshForwarding =
         unsupported(SshCapability.FORWARD_DYNAMIC_SOCKS5)
 
-    override suspend fun requestX11(singleConnection: Boolean) {
+    override suspend fun requestX11(
+        singleConnection: Boolean,
+        display: String?,
+        authCookie: String?,
+    ) {
         unsupported(SshCapability.X11_FORWARDING)
     }
+
+    override suspend fun forwardUnixLocal(
+        localSocketPath: String,
+        remoteSocketPath: String,
+    ): SshUnixForwarding = unsupported(SshCapability.FORWARD_UNIX_SOCKET)
+
+    override suspend fun forwardUnixRemote(
+        remoteSocketPath: String,
+        localSocketPath: String,
+    ): SshUnixForwarding = unsupported(SshCapability.FORWARD_UNIX_SOCKET)
 
     override suspend fun requestAgentForwarding(provider: SshAgentProvider) {
         unsupported(SshCapability.AGENT_FORWARDING)

@@ -109,8 +109,28 @@ class FakeTransport(
         error("unreachable")
     }
 
-    override suspend fun requestX11(singleConnection: Boolean) {
+    override suspend fun requestX11(
+        singleConnection: Boolean,
+        display: String?,
+        authCookie: String?,
+    ) {
         requireCapability(SshCapability.X11_FORWARDING)
+    }
+
+    override suspend fun forwardUnixLocal(
+        localSocketPath: String,
+        remoteSocketPath: String,
+    ): SshUnixForwarding {
+        requireCapability(SshCapability.FORWARD_UNIX_SOCKET)
+        error("unreachable")
+    }
+
+    override suspend fun forwardUnixRemote(
+        remoteSocketPath: String,
+        localSocketPath: String,
+    ): SshUnixForwarding {
+        requireCapability(SshCapability.FORWARD_UNIX_SOCKET)
+        error("unreachable")
     }
 
     override suspend fun requestAgentForwarding(provider: SshAgentProvider) {

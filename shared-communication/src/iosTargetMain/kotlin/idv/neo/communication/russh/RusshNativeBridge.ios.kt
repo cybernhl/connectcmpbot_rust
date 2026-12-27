@@ -21,6 +21,9 @@ import idv.neo.communication.russh.cinterop.cb_russh_forward_close
 import idv.neo.communication.russh.cinterop.cb_russh_forward_dynamic
 import idv.neo.communication.russh.cinterop.cb_russh_forward_local
 import idv.neo.communication.russh.cinterop.cb_russh_forward_remote
+import idv.neo.communication.russh.cinterop.cb_russh_forward_unix_local
+import idv.neo.communication.russh.cinterop.cb_russh_forward_unix_remote
+import idv.neo.communication.russh.cinterop.cb_russh_request_x11
 import idv.neo.communication.russh.cinterop.cb_russh_open_channel
 import idv.neo.communication.russh.cinterop.cb_russh_open_sftp
 import idv.neo.communication.russh.cinterop.cb_russh_sftp_close
@@ -85,6 +88,11 @@ internal class CinteropRusshNativeBridge : RusshNativeBridge {
         hostKeyCertificates: Boolean,
         externalAgent: Boolean,
         externalAgentSocket: String,
+        proxyKind: Int,
+        proxyHost: String,
+        proxyPort: Int,
+        proxyUsername: String,
+        proxyPassword: String,
         callbacks: RusshNativeCallbacks,
     ): Long = memScoped {
         val holder = CallbackHolder(callbacks)
@@ -218,6 +226,11 @@ internal class CinteropRusshNativeBridge : RusshNativeBridge {
             if (hostKeyCertificates) 1 else 0,
             if (externalAgent) 1 else 0,
             externalAgentSocket.cstr,
+            proxyKind,
+            proxyHost.cstr,
+            proxyPort,
+            proxyUsername.cstr,
+            proxyPassword.cstr,
             table.ptr,
             stableRef.asCPointer(),
             errBuf,
@@ -473,6 +486,62 @@ internal class CinteropRusshNativeBridge : RusshNativeBridge {
             }
         }
     }
+
+    // ---- X11 / Unix socket forwarding（批六）----
+    // X11 在 iOS 無 X server，Kotlin 層 capability 已擋下；bridge
+    // 仍實作對齊 C ABI（呼叫會以 err_buf 明確失敗，不假裝）。
+
+    override fun requestX11(
+        handle: Long,
+        singleConnection: Boolean,
+        display: String,
+        authCookie: String,
+    ) {
+        memScoped {
+            val errBuf = allocArray<ByteVar>(ERR_BUF_SIZE)
+            errBuf[0] = 0.toByte()
+            val rc = cb_russh_request_x11(
+                handle,
+                if (singleConnection) 1 else 0,
+                display.cstr,
+                authCookie.cstr,
+                errBuf,
+                ERR_BUF_SIZE,
+            )
+            if (rc != 0) {
+                val message = errBuf.toKString().ifEmpty { "russh X11 forwarding failed" }
+                throw IllegalStateException(message)
+            }
+        }
+    }
+
+    override fun forwardUnixLocal(handle: Long, localPath: String, remotePath: String): LongArray =
+        memScoped {
+            val errBuf = allocArray<ByteVar>(ERR_BUF_SIZE)
+            errBuf[0] = 0.toByte()
+            val forwardId = cb_russh_forward_unix_local(
+                handle, localPath.cstr, remotePath.cstr, errBuf, ERR_BUF_SIZE,
+            )
+            if (forwardId < 0) {
+                val message = errBuf.toKString().ifEmpty { "russh unix local forward failed" }
+                throw IllegalStateException(message)
+            }
+            longArrayOf(forwardId, 0)
+        }
+
+    override fun forwardUnixRemote(handle: Long, remotePath: String, localPath: String): LongArray =
+        memScoped {
+            val errBuf = allocArray<ByteVar>(ERR_BUF_SIZE)
+            errBuf[0] = 0.toByte()
+            val forwardId = cb_russh_forward_unix_remote(
+                handle, remotePath.cstr, localPath.cstr, errBuf, ERR_BUF_SIZE,
+            )
+            if (forwardId < 0) {
+                val message = errBuf.toKString().ifEmpty { "russh unix remote forward failed" }
+                throw IllegalStateException(message)
+            }
+            longArrayOf(forwardId, 0)
+        }
 
     // ---- SFTP（批五）：三入口 + codec，response buffer Rust 配置 ----
 

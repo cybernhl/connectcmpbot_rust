@@ -28,6 +28,7 @@ import idv.neo.communication.SftpResult
 import idv.neo.communication.SftpStatusCode
 import idv.neo.communication.SshProxy
 import idv.neo.communication.SshTransport
+import idv.neo.communication.SshUnixForwarding
 import idv.neo.communication.TransportState
 import idv.neo.communication.UnsupportedSshFeature
 import java.net.InetSocketAddress
@@ -96,9 +97,11 @@ class CbsshException(message: String, cause: Throwable? = null) : Exception(mess
  *
  * 未接通、呼叫明確拋 [UnsupportedSshFeature]（engine=CBSSH）：
  * X11（sshlib 無 API）、channel signal（sshlib 無 send-signal）、
- * proxy SOCKS/HTTP 連線（sshlib 無內建握手）、外部 ssh-agent 認證、
- * PIV、GSSAPI、unix socket forwarding。SFTP 批五（0.A.C）接
+ * 外部 ssh-agent 認證、PIV、GSSAPI（sshlib 無 API）、unix socket
+ * forwarding（sshlib 無 streamlocal API）。SFTP 批五（0.A.C）接
  * sshlib SshClient.openSftp，形狀即介面形狀的來源（見 Sftp.kt）。
+ * proxy 連出 SOCKS5/HTTP CONNECT 批六以自備 TransportFactory
+ * 接通（只套第一跳、目標交 proxy 解析，與 russh 形狀一致）。
  *
  * 細節與限制：
  * - cert host key 預設不廣告（比照 ConnectBot app，避免只 pin
@@ -178,7 +181,19 @@ class CbsshTransport(
             var client: SshClient? = null
             for ((index, hop) in hops.withIndex()) {
                 val isFinal = index == hops.lastIndex
-                val hopClient = SshClient(buildClientConfig(config, callbacks, hop, transportFactory))
+                // 批六 proxy 只套第一跳（transportFactory 尚為 null 時）；
+                // 之後跳走前一跳 direct-tcpip，不再經 proxy。
+                val hopFactory = transportFactory ?: if (config.proxy != SshProxy.None) {
+                    CbsshProxyTransportFactory(
+                        proxy = config.proxy,
+                        targetHost = hop.hostname,
+                        targetPort = hop.port,
+                        ipVersion = config.ipVersion,
+                    )
+                } else {
+                    null
+                }
+                val hopClient = SshClient(buildClientConfig(config, callbacks, hop, hopFactory))
                 clients += hopClient
                 when (val result = hopClient.connect()) {
                     is ConnectResult.Success -> Unit
@@ -271,10 +286,24 @@ class CbsshTransport(
 
     private fun validateConfig(config: SshConnectionConfig) {
         // 不支援的設定明確回報，不默默忽略。
-        when (config.proxy) {
-            is SshProxy.Socks5 -> requireCapability(SshCapability.PROXY_SOCKS)
-            is SshProxy.HttpConnect -> requireCapability(SshCapability.PROXY_HTTP)
+        // 批六 proxy 連出已接通，設定驗證明確拋錯（形狀同 russh）。
+        when (val proxy = config.proxy) {
+            is SshProxy.Socks5 -> {
+                requireCapability(SshCapability.PROXY_SOCKS)
+                validateProxy(proxy.host, proxy.port, proxy.username, proxy.password)
+            }
+            is SshProxy.HttpConnect -> {
+                requireCapability(SshCapability.PROXY_HTTP)
+                validateProxy(proxy.host, proxy.port, proxy.username, proxy.password)
+            }
             SshProxy.None -> Unit
+        }
+        // 批六 GSSAPI 誠實標不支援：sshlib 無 GSSAPI API。
+        if (config.gssapi) {
+            throw UnsupportedSshFeature(
+                SshCapability.AUTH_GSSAPI, engine, platform,
+                "sshlib has no GSSAPI API",
+            )
         }
         require(config.jumpHosts.size <= MAX_JUMP_HOSTS) {
             "jump chain too long: ${config.jumpHosts.size} > $MAX_JUMP_HOSTS"
@@ -301,6 +330,16 @@ class CbsshTransport(
             it.startsWith("cbssh.") && it != OPTION_HOST_KEY_CERTIFICATES
         }
         require(unknownOptions.isEmpty()) { "unknown cbssh options: $unknownOptions" }
+    }
+
+    private fun validateProxy(host: String, port: Int, username: String?, password: String?) {
+        require(host.isNotBlank()) { "proxy host is blank" }
+        require(port in 1..65535) { "proxy port out of range: $port" }
+        require((username?.length ?: 0) <= 255) { "proxy username too long" }
+        require((password?.length ?: 0) <= 255) { "proxy password too long" }
+        require(password == null || username != null) {
+            "proxy password without username"
+        }
     }
 
     private fun buildClientConfig(
@@ -496,10 +535,34 @@ class CbsshTransport(
         return CbsshForwarding(forwarder, scope)
     }
 
-    override suspend fun requestX11(singleConnection: Boolean) {
+    override suspend fun requestX11(
+        singleConnection: Boolean,
+        display: String?,
+        authCookie: String?,
+    ) {
         // sshlib 無 X11 API，明確拋不支援，不假裝成功。
         throw UnsupportedSshFeature(
             SshCapability.X11_FORWARDING, engine, platform, "sshlib has no X11 API",
+        )
+    }
+
+    override suspend fun forwardUnixLocal(
+        localSocketPath: String,
+        remoteSocketPath: String,
+    ): SshUnixForwarding {
+        throw UnsupportedSshFeature(
+            SshCapability.FORWARD_UNIX_SOCKET, engine, platform,
+            "sshlib has no streamlocal API",
+        )
+    }
+
+    override suspend fun forwardUnixRemote(
+        remoteSocketPath: String,
+        localSocketPath: String,
+    ): SshUnixForwarding {
+        throw UnsupportedSshFeature(
+            SshCapability.FORWARD_UNIX_SOCKET, engine, platform,
+            "sshlib has no streamlocal API",
         )
     }
 

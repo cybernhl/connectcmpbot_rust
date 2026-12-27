@@ -25,7 +25,12 @@
 //! is refused), subsystem "smoke-sub", agent forwarding request,
 //! direct-tcpip (jump / local / dynamic forwarding) and
 //! tcpip_forward (remote forwarding), so cbssh/russh capability
-//! smoke tests can run against it.
+//! smoke tests can run against it. Batch 6: x11-req (cookie recorded;
+//! exec "x11-echo:<real-cookie-hex>" opens an x11 channel, sends an
+//! X11 setup packet carrying the fake cookie plus a payload, and
+//! verifies the echo came back with the real cookie swapped in;
+//! exec "x11-echo-plain" sends a plain payload), direct-streamlocal
+//! and streamlocal-forward (Unix socket forwarding, unix only).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -37,6 +42,9 @@ use tokio::net::{TcpListener, TcpStream};
 #[derive(Clone)]
 struct SmokeServer {
     forwards: Arc<std::sync::Mutex<HashMap<u32, tokio::task::JoinHandle<()>>>>,
+    streamlocal_forwards: Arc<std::sync::Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    /// Fake X11 cookie from the latest x11-req (batch 6).
+    x11_cookie: Arc<std::sync::Mutex<Option<String>>>,
     fs: Arc<std::sync::Mutex<SmokeFs>>,
     /// Certificate mode: only certificate auth for user "demo".
     cert_mode: bool,
@@ -46,6 +54,8 @@ struct SmokeServer {
 
 struct SmokeHandler {
     forwards: Arc<std::sync::Mutex<HashMap<u32, tokio::task::JoinHandle<()>>>>,
+    streamlocal_forwards: Arc<std::sync::Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    x11_cookie: Arc<std::sync::Mutex<Option<String>>>,
     fs: Arc<std::sync::Mutex<SmokeFs>>,
     cert_mode: bool,
     trusted_ca_fingerprint: Option<String>,
@@ -66,6 +76,8 @@ impl russh::server::Server for SmokeServer {
     fn new_client(&mut self, _peer: Option<std::net::SocketAddr>) -> SmokeHandler {
         SmokeHandler {
             forwards: self.forwards.clone(),
+            streamlocal_forwards: self.streamlocal_forwards.clone(),
+            x11_cookie: self.x11_cookie.clone(),
             fs: self.fs.clone(),
             cert_mode: self.cert_mode,
             trusted_ca_fingerprint: self.trusted_ca_fingerprint.clone(),
@@ -240,6 +252,16 @@ impl russh::server::Handler for SmokeHandler {
     ) -> Result<(), Self::Error> {
         let _ = session.channel_success(channel);
         let command = String::from_utf8_lossy(data).into_owned();
+        if command == "x11-echo-plain" || command.starts_with("x11-echo:") {
+            // Spawn: opening the x11 channel from inside the handler
+            // would deadlock the session loop (same as agent-sign).
+            let handle = session.handle();
+            let fake_cookie = self.x11_cookie.lock().unwrap().clone();
+            tokio::spawn(async move {
+                x11_echo_exec(handle, channel, command, fake_cookie).await;
+            });
+            return Ok(());
+        }
         if command == "agent-sign" {
             // Spawn: opening the agent channel from inside the
             // handler would deadlock the session loop.
@@ -344,6 +366,130 @@ impl russh::server::Handler for SmokeHandler {
         _session: &mut Session,
     ) -> Result<bool, Self::Error> {
         Ok(true)
+    }
+
+    /// Batch 6 X11: record the fake cookie, accept the request.
+    async fn x11_request(
+        &mut self,
+        channel: ChannelId,
+        _single_connection: bool,
+        x11_auth_protocol: &str,
+        x11_auth_cookie: &str,
+        _x11_screen_number: u32,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if x11_auth_protocol == "MIT-MAGIC-COOKIE-1" && !x11_auth_cookie.is_empty() {
+            *self.x11_cookie.lock().unwrap() = Some(x11_auth_cookie.to_string());
+            let _ = session.channel_success(channel);
+        } else {
+            let _ = session.channel_failure(channel);
+        }
+        Ok(())
+    }
+
+    /// Batch 6 direct-streamlocal: connect the Unix socket and relay.
+    async fn channel_open_direct_streamlocal(
+        &mut self,
+        channel: Channel<Msg>,
+        socket_path: &str,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        #[cfg(unix)]
+        {
+            match tokio::net::UnixStream::connect(socket_path).await {
+                Ok(mut stream) => {
+                    reply.accept().await;
+                    tokio::spawn(async move {
+                        let mut channel_stream = channel.into_stream();
+                        let _ =
+                            tokio::io::copy_bidirectional(&mut stream, &mut channel_stream).await;
+                    });
+                }
+                Err(e) => {
+                    eprintln!("direct-streamlocal connect {socket_path} failed: {e}");
+                    reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = channel;
+            eprintln!("direct-streamlocal {socket_path}: unix sockets unsupported here");
+            reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+        }
+        Ok(())
+    }
+
+    /// Batch 6 streamlocal-forward: listen on the Unix socket,
+    /// relay accepted connections over forwarded-streamlocal.
+    async fn streamlocal_forward(
+        &mut self,
+        socket_path: &str,
+        session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        #[cfg(unix)]
+        {
+            let listener = match tokio::net::UnixListener::bind(socket_path) {
+                Ok(listener) => listener,
+                Err(e) => {
+                    eprintln!("streamlocal_forward bind {socket_path} failed: {e}");
+                    return Ok(false);
+                }
+            };
+            let handle = session.handle();
+            let path = socket_path.to_string();
+            let task = tokio::spawn(async move {
+                loop {
+                    let (mut stream, _addr) = match listener.accept().await {
+                        Ok(pair) => pair,
+                        Err(_) => break,
+                    };
+                    let handle = handle.clone();
+                    let path = path.clone();
+                    tokio::spawn(async move {
+                        match handle.channel_open_forwarded_streamlocal(path.clone()).await {
+                            Ok(channel) => {
+                                let mut channel_stream = channel.into_stream();
+                                let _ = tokio::io::copy_bidirectional(
+                                    &mut stream,
+                                    &mut channel_stream,
+                                )
+                                .await;
+                            }
+                            Err(e) => {
+                                eprintln!("forwarded-streamlocal open {path} failed: {e:?}")
+                            }
+                        }
+                    });
+                }
+            });
+            self.streamlocal_forwards
+                .lock()
+                .unwrap()
+                .insert(socket_path.to_string(), task);
+            Ok(true)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = session;
+            eprintln!("streamlocal_forward {socket_path}: unix sockets unsupported here");
+            Ok(false)
+        }
+    }
+
+    async fn cancel_streamlocal_forward(
+        &mut self,
+        socket_path: &str,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        if let Some(task) = self.streamlocal_forwards.lock().unwrap().remove(socket_path) {
+            task.abort();
+            let _ = std::fs::remove_file(socket_path);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     async fn tcpip_forward(
@@ -462,6 +608,106 @@ async fn read_agent_frame(
             _ => return None,
         }
     }
+}
+
+fn hex_decode(input: &str) -> Option<Vec<u8>> {
+    if input.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(input.len() / 2);
+    for pair in bytes.chunks(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push((hi * 16 + lo) as u8);
+    }
+    Some(out)
+}
+
+/// Exec "x11-echo:<real-cookie-hex>" / "x11-echo-plain" (batch 6):
+/// open an x11 channel to the client (relayed to its local X echo
+/// server), send a payload and verify the echo. The cookie form
+/// sends an X11 setup packet carrying the fake cookie recorded from
+/// x11-req and checks the echoed setup carries the real cookie.
+async fn x11_echo_exec(
+    handle: russh::server::Handle,
+    channel: ChannelId,
+    command: String,
+    fake_cookie: Option<String>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let result: Result<String, String> = async {
+        let x11 = handle
+            .channel_open_x11("127.0.0.1", 6000)
+            .await
+            .map_err(|e| format!("SMOKE-X11-UNAVAILABLE {e:?}"))?;
+        let mut stream = x11.into_stream();
+        if command == "x11-echo-plain" {
+            stream
+                .write_all(b"ping-x11-plain")
+                .await
+                .map_err(|e| format!("x11 write failed: {e}"))?;
+            let mut buf = vec![0u8; "ping-x11-plain".len()];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                stream.read_exact(&mut buf),
+            )
+            .await
+            .map_err(|_| "x11 echo timed out".to_string())?
+            .map_err(|e| format!("x11 read failed: {e}"))?;
+            if buf == b"ping-x11-plain" {
+                return Ok("SMOKE-X11-ECHO-OK".to_string());
+            }
+            return Err(format!(
+                "SMOKE-X11-ECHO-MISMATCH {:?}",
+                String::from_utf8_lossy(&buf)
+            ));
+        }
+        let real_hex = command.strip_prefix("x11-echo:").unwrap_or_default();
+        let real = hex_decode(real_hex).ok_or("bad real cookie hex")?;
+        let fake = fake_cookie
+            .as_deref()
+            .and_then(hex_decode)
+            .ok_or("SMOKE-X11-NO-COOKIE (x11-req not recorded)")?;
+        // Little-endian X11 setup: 'l', pad, 11.0, auth name/data.
+        let mut packet = vec![0x6c, 0, 11, 0, 0, 0];
+        packet.extend_from_slice(&18u16.to_le_bytes());
+        packet.extend_from_slice(&(fake.len() as u16).to_le_bytes());
+        packet.extend_from_slice(&0u16.to_le_bytes());
+        packet.extend_from_slice(b"MIT-MAGIC-COOKIE-1");
+        packet.extend_from_slice(&[0, 0]);
+        packet.extend_from_slice(&fake);
+        packet.extend_from_slice(b"ping-x11");
+        stream
+            .write_all(&packet)
+            .await
+            .map_err(|e| format!("x11 write failed: {e}"))?;
+        let mut buf = vec![0u8; packet.len()];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            stream.read_exact(&mut buf),
+        )
+        .await
+        .map_err(|_| "x11 echo timed out".to_string())?
+        .map_err(|e| format!("x11 read failed: {e}"))?;
+        let cookie_at = 32..32 + real.len();
+        if buf[cookie_at.clone()] == real[..] && &buf[packet.len() - 8..] == b"ping-x11" {
+            Ok("SMOKE-X11-COOKIE-SWAP-OK".to_string())
+        } else if buf[cookie_at] == fake[..] {
+            Err("SMOKE-X11-COOKIE-NOT-SWAPPED".to_string())
+        } else {
+            Err("SMOKE-X11-ECHO-MISMATCH".to_string())
+        }
+    }
+    .await;
+    let out = match result {
+        Ok(marker) => marker,
+        Err(message) => message,
+    };
+    let _ = handle.data(channel, format!("{out}\r\n").into_bytes()).await;
+    let _ = handle.exit_status_request(channel, 0).await;
+    let _ = handle.eof(channel).await;
+    let _ = handle.close(channel).await;
 }
 
 /// Exec "agent-sign": ask the client's forwarded agent to sign
@@ -674,6 +920,8 @@ async fn main() {
     config.auth_rejection_time_initial = Some(std::time::Duration::from_millis(0));
     let mut server = SmokeServer {
         forwards: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        streamlocal_forwards: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        x11_cookie: Arc::new(std::sync::Mutex::new(None)),
         fs: Arc::new(std::sync::Mutex::new(SmokeFs::new())),
         cert_mode: false,
         trusted_ca_fingerprint: None,

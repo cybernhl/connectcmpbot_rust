@@ -156,18 +156,45 @@ class AndroidEngineInstrumentedTest {
      * emulator 以 10.0.2.2 連。certificate 認證（嵌入 test-only
      * user cert + seed 組 PKCS8 私鑰，Java Ed25519 簽名）+ host key
      * certificate 呈現 + agent forwarding 真簽名驗證 + 外部 agent
-     * 明確不支援。capability 23 項（無 AUTH_EXTERNAL_AGENT，含批五 SFTP）。
+     * 明確不支援。capability 26 項（無 AUTH_EXTERNAL_AGENT/X11，含批五 SFTP 與批六 unix/proxy）。
      * emulator 證據，不等於實機。
      */
     @Test
     fun russhBatch4AuthCompletionOnAndroid() = runBlocking {
         val probe = RusshTransport()
-        assertEquals(23, probe.capabilities.size)
+        assertEquals(26, probe.capabilities.size)
         assertTrue(SshCapability.AUTH_CERTIFICATE in probe.capabilities)
         assertTrue(SshCapability.HOSTKEY_CERTIFICATE in probe.capabilities)
         assertTrue(SshCapability.HOSTKEY_UPDATE_LEARNING in probe.capabilities)
         assertTrue(SshCapability.AGENT_FORWARDING in probe.capabilities)
         assertTrue(SshCapability.AUTH_EXTERNAL_AGENT !in probe.capabilities)
+        // 批六：unix socket/proxy 在 Android 集內；X11 Desktop 限定、
+        // GSSAPI/FIDO2/PIV russh 不假裝。
+        for (capability in listOf(
+            SshCapability.FORWARD_UNIX_SOCKET,
+            SshCapability.PROXY_SOCKS,
+            SshCapability.PROXY_HTTP,
+        )) {
+            assertTrue(capability in probe.capabilities)
+        }
+        for (capability in listOf(
+            SshCapability.X11_FORWARDING,
+            SshCapability.AUTH_GSSAPI,
+            SshCapability.AUTH_FIDO2_SK,
+            SshCapability.AUTH_PIV,
+        )) {
+            assertTrue(capability !in probe.capabilities)
+        }
+        val x11Error = try {
+            RusshTransport().requestX11()
+            null
+        } catch (e: UnsupportedSshFeature) {
+            e
+        }
+        assertTrue("x11 must throw UnsupportedSshFeature", x11Error != null)
+        assertEquals(SshCapability.X11_FORWARDING, x11Error!!.feature)
+        assertEquals(SshPlatform.ANDROID, x11Error.platform)
+        println("ANDROID-RUSSH-BATCH6-OK")
 
         // External agent explicitly unsupported on Android.
         val extAgentError = try {

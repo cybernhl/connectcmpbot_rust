@@ -7,6 +7,9 @@ import idv.neo.communication.IpVersion
 import idv.neo.communication.JumpHost
 import idv.neo.communication.HostKeyInfo
 import idv.neo.communication.PolicyWarning
+import idv.neo.communication.SmokeProxyServer
+import idv.neo.communication.SshProxy
+import idv.neo.communication.UnsupportedSshFeature
 import idv.neo.communication.SshCallbacks
 import idv.neo.communication.SshCapability
 import idv.neo.communication.SshConnectionConfig
@@ -460,7 +463,7 @@ class RusshSmokeTest {
         )) {
             assertTrue(capability in probe.capabilities, "missing capability $capability")
         }
-        assertEquals(24, probe.capabilities.size, "russh Desktop capability count")
+        assertEquals(28, probe.capabilities.size, "russh Desktop capability count")
 
         fun passwordCallbacks() = object : SshCallbacks {
             override suspend fun verifyHostKey(
@@ -707,7 +710,7 @@ class RusshSmokeTest {
     /**
      * 批四認證補完真連線驗證（cert server 由 CI 以 cert-dir 模式啟動，
      * RUSSH_SMOKE_CERT_PORT / RUSSH_SMOKE_CERT_DIR）：
-     * - capability Desktop 24 項，含批四五項與批五 SFTP。
+     * - capability Desktop 28 項，含批四五項、批五 SFTP 與批六長尾。
      * - certificate 認證：cert server 只收 cert（password/plain key
      *   全拒），連上即證明 cert 路徑；簽名外包 callback（seed 組
      *   PKCS8 私鑰）。
@@ -738,7 +741,7 @@ class RusshSmokeTest {
         )) {
             assertTrue(capability in probe.capabilities, "missing capability $capability")
         }
-        assertEquals(24, probe.capabilities.size, "russh Desktop capability count")
+        assertEquals(28, probe.capabilities.size, "russh Desktop capability count")
 
         fun readCertBlob(name: String): ByteArray {
             val line = java.io.File(certDir, name).readText().trim()
@@ -1119,6 +1122,346 @@ class RusshSmokeTest {
         }
         println("RUSSH-SMOKE-SFTP-SSHD-OK")
         transport.close()
+    }
+
+    /**
+     * 批六長尾真連線驗證：
+     * - capability Desktop 28 項（X11/unix/proxy 在，GSSAPI/FIDO2/PIV 不假裝）。
+     * - GSSAPI 開啟明確拋 UnsupportedSshFeature（查證結論）。
+     * - X11：requestX11 後 exec x11-echo，server 開 x11 channel，
+     *   relay 到本機 echo（假 X server），fake cookie 換真 cookie；
+     *   無 cookie 版 plain echo。
+     * - Unix socket forwarding 雙向往返（Windows 跳過並明說）。
+     * - Proxy 連出：SOCKS5（含認證、domain 目標）與 HTTP CONNECT
+     *   （含 Basic 認證）經本機 proxy 連 smoke server shell echo；
+     *   SOCKS5 密碼錯誤明確失敗。
+     */
+    @Test
+    fun batch6X11UnixProxy() = runBlocking {
+        if (port == null) { println("RUSSH-SMOKE-SKIP: RUSSH_SMOKE_PORT not set"); return@runBlocking }
+        val probe = RusshTransport()
+        assertEquals(28, probe.capabilities.size, "russh Desktop capability count")
+        for (capability in listOf(
+            SshCapability.X11_FORWARDING,
+            SshCapability.FORWARD_UNIX_SOCKET,
+            SshCapability.PROXY_SOCKS,
+            SshCapability.PROXY_HTTP,
+        )) {
+            assertTrue(capability in probe.capabilities, "missing capability $capability")
+        }
+        for (capability in listOf(
+            SshCapability.AUTH_GSSAPI,
+            SshCapability.AUTH_FIDO2_SK,
+            SshCapability.AUTH_PIV,
+        )) {
+            assertTrue(capability !in probe.capabilities, "must not claim $capability")
+        }
+
+        fun passwordCallbacks() = object : SshCallbacks {
+            override suspend fun verifyHostKey(
+                hostname: String,
+                port: Int,
+                key: HostKeyInfo,
+            ): Boolean = true
+
+            override suspend fun onPasswordNeeded(hostname: String, username: String): String =
+                "smoke-pass"
+        }
+
+        // GSSAPI 誠實標不支援，開啟即拋（不連網路）。
+        val gssapiError = assertFailsWith<UnsupportedSshFeature> {
+            RusshTransport().connect(
+                SshConnectionConfig(hostname = "127.0.0.1", port = port!!, username = "demo")
+                    .copy(gssapi = true),
+                passwordCallbacks(),
+            )
+        }
+        assertEquals(SshCapability.AUTH_GSSAPI, gssapiError.feature)
+        println("RUSSH-SMOKE-GSSAPI-UNSUPPORTED-OK")
+
+        // 本機 echo server 當假 X server（TCP）。
+        val xEchoServer = java.net.ServerSocket(0)
+        val xEchoThread = kotlin.concurrent.thread(isDaemon = true) {
+            while (!xEchoServer.isClosed) {
+                val socket = runCatching { xEchoServer.accept() }.getOrNull() ?: break
+                kotlin.concurrent.thread(isDaemon = true) {
+                    runCatching {
+                        socket.use {
+                            val input = it.getInputStream()
+                            val output = it.getOutputStream()
+                            val buf = ByteArray(4096)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                output.write(buf, 0, n)
+                                output.flush()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // display number = echo port - 6000（ffi 連 6000+display）。
+        val display = "127.0.0.1:${xEchoServer.localPort - 6000}"
+
+        val transport = RusshTransport()
+        withTimeout(30_000) {
+            transport.connect(
+                SshConnectionConfig(hostname = "127.0.0.1", port = port!!, username = "demo"),
+                passwordCallbacks(),
+            )
+        }
+
+        suspend fun execMarker(command: String, marker: String): String {
+            val channel = transport.openChannel()
+            val out = async {
+                val sb = StringBuilder()
+                channel.stdout.first { data ->
+                    sb.append(data.decodeToString())
+                    sb.contains(marker) || sb.contains("SMOKE-X11-")
+                }
+                sb.toString()
+            }
+            channel.exec(command)
+            val text = withTimeout(20_000) { out.await() }
+            channel.close()
+            return text
+        }
+
+        // X11 with cookie swap: real cookie = 0xbb * 16.
+        val realCookie = "bb".repeat(16)
+        withTimeout(15_000) {
+            transport.requestX11(display = display, authCookie = realCookie)
+        }
+        val swapOut = execMarker("x11-echo:$realCookie", "SMOKE-X11-COOKIE-SWAP-OK")
+        assertTrue(
+            swapOut.contains("SMOKE-X11-COOKIE-SWAP-OK"),
+            "x11 cookie swap marker missing: $swapOut",
+        )
+        println("RUSSH-SMOKE-X11-COOKIE-SWAP-OK")
+
+        // X11 plain relay (no cookie swap).
+        withTimeout(15_000) { transport.requestX11(display = display) }
+        val plainOut = execMarker("x11-echo-plain", "SMOKE-X11-ECHO-OK")
+        assertTrue(plainOut.contains("SMOKE-X11-ECHO-OK"), "x11 echo marker missing: $plainOut")
+        println("RUSSH-SMOKE-X11-OK")
+        xEchoServer.close()
+        xEchoThread.join(2_000)
+
+        // Unix socket forwarding 雙向（Windows 無 UDS relay，明說跳過）。
+        val osName = System.getProperty("os.name").lowercase()
+        if (osName.contains("windows")) {
+            val unixError = assertFailsWith<Exception> {
+                transport.forwardUnixLocal("/tmp/cb6-local.sock", "/tmp/cb6-remote.sock")
+            }
+            assertTrue(
+                unixError.message?.contains("Windows") == true,
+                "windows unix forward error: ${unixError.message}",
+            )
+            println("RUSSH-SMOKE-UNIX-SKIP-WINDOWS")
+        } else {
+            val stamp = System.nanoTime().toString().takeLast(8)
+            val echoPath = "/tmp/cb6-echo-$stamp.sock"
+            val localPath = "/tmp/cb6-local-$stamp.sock"
+            val remotePath = "/tmp/cb6-remote-$stamp.sock"
+            val echoServer = UnixEchoServer(echoPath)
+            try {
+                // Local: 本機 listen -> direct-streamlocal -> echo socket。
+                val local = transport.forwardUnixLocal(localPath, echoPath)
+                assertEquals(localPath, local.localSocketPath)
+                assertEquals("ping-unix-local", unixEcho(localPath, "ping-unix-local"))
+                println("RUSSH-SMOKE-UNIX-LOCAL-OK")
+                local.close()
+                // close 移除自己建立的 socket 檔（輪詢等清理）。
+                var removed = false
+                repeat(50) {
+                    if (!removed) {
+                        removed = !java.io.File(localPath).exists()
+                        if (!removed) kotlinx.coroutines.delay(100)
+                    }
+                }
+                assertTrue(removed, "unix local socket file not removed on close")
+
+                // Remote: server listen -> forwarded-streamlocal -> echo。
+                val remote = transport.forwardUnixRemote(remotePath, echoPath)
+                assertEquals(remotePath, remote.remoteSocketPath)
+                assertEquals("ping-unix-remote", unixEcho(remotePath, "ping-unix-remote"))
+                println("RUSSH-SMOKE-UNIX-REMOTE-OK")
+                remote.close()
+                var remoteRemoved = false
+                repeat(50) {
+                    if (!remoteRemoved) {
+                        remoteRemoved = !java.io.File(remotePath).exists()
+                        if (!remoteRemoved) kotlinx.coroutines.delay(100)
+                    }
+                }
+                assertTrue(remoteRemoved, "unix remote socket file not removed on cancel")
+                println("RUSSH-SMOKE-UNIX-OK")
+            } finally {
+                echoServer.close()
+            }
+        }
+        transport.close()
+
+        // Proxy 連出：SOCKS5（含認證，domain 目標交 proxy 解析）。
+        val socksProxy = SmokeProxyServer(
+            SmokeProxyServer.Kind.SOCKS5,
+            expectedUsername = "proxy-user",
+            expectedPassword = "proxy-pass",
+        )
+        try {
+            val viaSocks = RusshTransport()
+            val received = async {
+                val sb = StringBuilder()
+                viaSocks.incoming.first { data ->
+                    sb.append(data.decodeToString())
+                    sb.contains("SMOKE-ECHO:via-socks-proxy")
+                }
+                sb.toString()
+            }
+            withTimeout(30_000) {
+                viaSocks.connect(
+                    SshConnectionConfig(hostname = "localhost", port = port!!, username = "demo")
+                        .copy(
+                            proxy = SshProxy.Socks5(
+                                host = "127.0.0.1",
+                                port = socksProxy.port,
+                                username = "proxy-user",
+                                password = "proxy-pass",
+                            )
+                        ),
+                    passwordCallbacks(),
+                )
+            }
+            viaSocks.write("via-socks-proxy\n".encodeToByteArray())
+            assertTrue(withTimeout(15_000) { received.await() }.contains("SMOKE-OK"))
+            assertTrue(socksProxy.authOk, "socks proxy auth not verified")
+            assertEquals("localhost:${port!!}", socksProxy.lastTarget)
+            println("RUSSH-SMOKE-PROXY-SOCKS-OK")
+            viaSocks.close()
+
+            // 密碼錯誤明確失敗，不假裝直連。
+            val badProxy = RusshTransport()
+            assertFailsWith<Exception> {
+                withTimeout(30_000) {
+                    badProxy.connect(
+                        SshConnectionConfig(
+                            hostname = "localhost", port = port!!, username = "demo",
+                        ).copy(
+                            proxy = SshProxy.Socks5(
+                                host = "127.0.0.1",
+                                port = socksProxy.port,
+                                username = "proxy-user",
+                                password = "wrong-pass",
+                            )
+                        ),
+                        passwordCallbacks(),
+                    )
+                }
+            }
+            badProxy.close()
+            println("RUSSH-SMOKE-PROXY-SOCKS-AUTH-REFUSED-OK")
+        } finally {
+            socksProxy.close()
+        }
+
+        // Proxy 連出：HTTP CONNECT（含 Basic 認證）。
+        val httpProxy = SmokeProxyServer(
+            SmokeProxyServer.Kind.HTTP_CONNECT,
+            expectedUsername = "proxy-user",
+            expectedPassword = "proxy-pass",
+        )
+        try {
+            val viaHttp = RusshTransport()
+            val received = async {
+                val sb = StringBuilder()
+                viaHttp.incoming.first { data ->
+                    sb.append(data.decodeToString())
+                    sb.contains("SMOKE-ECHO:via-http-proxy")
+                }
+                sb.toString()
+            }
+            withTimeout(30_000) {
+                viaHttp.connect(
+                    SshConnectionConfig(hostname = "localhost", port = port!!, username = "demo")
+                        .copy(
+                            proxy = SshProxy.HttpConnect(
+                                host = "127.0.0.1",
+                                port = httpProxy.port,
+                                username = "proxy-user",
+                                password = "proxy-pass",
+                            )
+                        ),
+                    passwordCallbacks(),
+                )
+            }
+            viaHttp.write("via-http-proxy\n".encodeToByteArray())
+            assertTrue(withTimeout(15_000) { received.await() }.contains("SMOKE-OK"))
+            assertTrue(httpProxy.authOk, "http proxy auth not verified")
+            assertEquals("localhost:${port!!}", httpProxy.lastTarget)
+            println("RUSSH-SMOKE-PROXY-HTTP-OK")
+            viaHttp.close()
+        } finally {
+            httpProxy.close()
+        }
+        println("RUSSH-SMOKE-PROXY-OK")
+        println("RUSSH-SMOKE-BATCH6-OK")
+    }
+
+    /** 本機 Unix socket echo server（批六 smoke，JVM UDS）。 */
+    private class UnixEchoServer(path: String) {
+        private val channel = java.nio.channels.ServerSocketChannel.open(
+            java.net.StandardProtocolFamily.UNIX,
+        )
+        private val socketFile = java.io.File(path)
+
+        init {
+            socketFile.delete()
+            channel.bind(java.net.UnixDomainSocketAddress.of(path))
+            kotlin.concurrent.thread(isDaemon = true) {
+                while (channel.isOpen) {
+                    val client = runCatching { channel.accept() }.getOrNull() ?: break
+                    kotlin.concurrent.thread(isDaemon = true) {
+                        runCatching {
+                            client.use {
+                                val buffer = java.nio.ByteBuffer.allocate(4096)
+                                while (true) {
+                                    buffer.clear()
+                                    val n = it.read(buffer)
+                                    if (n < 0) break
+                                    buffer.flip()
+                                    while (buffer.hasRemaining()) it.write(buffer)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fun close() {
+            runCatching { channel.close() }
+            socketFile.delete()
+        }
+    }
+
+    private fun unixEcho(path: String, payload: String): String {
+        java.nio.channels.SocketChannel.open(java.net.StandardProtocolFamily.UNIX).use { socket ->
+            socket.connect(java.net.UnixDomainSocketAddress.of(path))
+            val out = java.nio.ByteBuffer.wrap(payload.encodeToByteArray())
+            while (out.hasRemaining()) socket.write(out)
+            val buffer = java.nio.ByteBuffer.allocate(64)
+            var read = 0
+            while (read < payload.length) {
+                val n = socket.read(buffer)
+                assertTrue(n > 0, "unix echo EOF after $read bytes")
+                read += n
+            }
+            buffer.flip()
+            val bytes = ByteArray(read)
+            buffer.get(bytes)
+            return bytes.decodeToString()
+        }
     }
 
     private fun sshString(bytes: ByteArray): ByteArray {
