@@ -165,9 +165,9 @@ internal class SmokeProxyServer(
             }
             if (!authOk) {
                 output.write(
-                    "HTTP/1.1 407 Proxy Authentication Required\r\n" +
-                        "Proxy-Authenticate: Basic\r\nContent-Length: 0\r\n\r\n"
-                            .encodeToByteArray()
+                    ("HTTP/1.1 407 Proxy Authentication Required\r\n" +
+                        "Proxy-Authenticate: Basic\r\nContent-Length: 0\r\n\r\n")
+                        .encodeToByteArray()
                 )
                 output.flush()
                 error("http proxy auth mismatch")
