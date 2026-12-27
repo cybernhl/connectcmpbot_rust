@@ -11,12 +11,13 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.connectbot.sshlib.transport.Transport
 import org.connectbot.sshlib.transport.TransportException
 import org.connectbot.sshlib.transport.TransportFactory
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 
 /**
  * cbssh proxy 連出（批六 PROXY_SOCKS/PROXY_HTTP）：sshlib 無內建
@@ -28,6 +29,7 @@ import org.connectbot.sshlib.transport.TransportFactory
  * Proxy-Authorization。握手失敗拋 [TransportException]，不假裝
  * 直連；密碼不進 log/例外訊息。
  */
+@OptIn(ExperimentalEncodingApi::class)
 internal class CbsshProxyTransportFactory(
     private val proxy: SshProxy,
     private val targetHost: String,
@@ -218,8 +220,10 @@ internal class CbsshProxyTransportFactory(
             append("Host: $authority\r\n")
             append("Proxy-Connection: keep-alive\r\n")
             if (!username.isNullOrEmpty()) {
-                val credentials = Base64.getEncoder()
-                    .encodeToString("$username:${password ?: ""}".encodeToByteArray())
+                // kotlin.io.encoding（minSdk 24 無 java.util.Base64）。
+                val credentials = Base64.encode(
+                    "$username:${password ?: ""}".encodeToByteArray()
+                )
                 append("Proxy-Authorization: Basic $credentials\r\n")
             }
             append("\r\n")
