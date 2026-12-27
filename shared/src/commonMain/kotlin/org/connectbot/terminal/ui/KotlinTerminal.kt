@@ -38,8 +38,6 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.utf16CodePoint
-import androidx.compose.ui.input.pointer.PointerEventType
-import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
@@ -357,15 +355,12 @@ internal fun KotlinTerminal(
                         }
                     }
                 }
-                .onPointerEvent(PointerEventType.Scroll) { event ->
-                    val deltaY = event.changes.firstOrNull()?.scrollDelta?.y ?: 0f
-                    if (deltaY != 0f) {
-                        val lines = (deltaY * 3).toInt().let {
-                            if (it == 0) if (deltaY > 0) 1 else -1 else it
-                        }
-                        scrollOffset = (scrollOffset - lines)
-                            .coerceIn(0, snapshot.scrollback.size)
+                .terminalScrollWheel { deltaY ->
+                    val lines = (deltaY * 3).toInt().let {
+                        if (it == 0) if (deltaY > 0) 1 else -1 else it
                     }
+                    scrollOffset = (scrollOffset - lines)
+                        .coerceIn(0, snapshot.scrollback.size)
                 },
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
@@ -616,3 +611,13 @@ private fun sameStyle(a: VtCell, b: VtCell): Boolean =
 
 /** IME sentinel 前綴（見 KotlinTerminal 檔頭 iOS 軟體鍵盤說明）。 */
 private const val IME_SENTINEL = " "
+
+/**
+ * 滑鼠滾輪捲 scrollback：onPointerEvent 只存在 Desktop/iOS，
+ * Android 無此 API（CI run 161 compileAndroidMain 實證），故
+ * expect/actual 切分；Android actual 為 no-op（觸控拖曳給
+ * selection，捲動靠 Shift+Page 鍵，外接滑鼠滾輪未接）。
+ */
+internal expect fun Modifier.terminalScrollWheel(
+    onScroll: (Float) -> Unit,
+): Modifier

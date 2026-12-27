@@ -1,5 +1,10 @@
 package org.connectbot.terminal.ui
 
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.onPointerEvent
+
 import platform.Foundation.NSLock
 
 /**
@@ -17,4 +22,13 @@ internal actual class TermLock {
             lock.unlock()
         }
     }
+}
+
+
+@OptIn(ExperimentalComposeUiApi::class)
+internal actual fun Modifier.terminalScrollWheel(
+    onScroll: (Float) -> Unit,
+): Modifier = onPointerEvent(PointerEventType.Scroll) { event ->
+    val deltaY = event.changes.firstOrNull()?.scrollDelta?.y ?: 0f
+    if (deltaY != 0f) onScroll(deltaY)
 }
