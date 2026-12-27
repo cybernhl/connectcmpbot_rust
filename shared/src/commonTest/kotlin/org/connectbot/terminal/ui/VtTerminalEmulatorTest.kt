@@ -248,7 +248,7 @@ class VtTerminalEmulatorTest {
         assertEquals("\u250C\u2500\u2510", e.snapshot.value.line(0))
         // insert mode
         val e2 = emulator(rows = 2, cols = 10)
-        e2.feed("ac\u001B[2D\u001B[4hb\u001B[4l")
+        e2.feed("ac\u001B[1D\u001B[4hb\u001B[4l")
         assertEquals("abc", e2.snapshot.value.line(0))
         // tab 到 8 的倍數
         val e3 = emulator(rows = 2, cols = 20)
