@@ -2,6 +2,7 @@ package org.connectbot.terminal.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -58,30 +59,29 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 
 /**
- * libvterm 終端機渲染（libvtermMain：Desktop/JVM + iOS 共用，
- * actual 在各平台 Terminal.*.kt 委派本 composable）。
+ * 純 Kotlin 終端機渲染（commonMain，kotlin-terminal-all branch）：
+ * Desktop(JVM)/Android/iOS 共用同一份 Canvas 渲染與輸入橋接，
+ * emulator 為 [VtTerminalEmulator]（取代 libvterm JNI / 真 termlib
+ * AAR / iOS cinterop staticlib；主線 master 不受影響）。
  *
- * - Emulator：[LibvtermTerminalEmulator] libvterm（JVM JNI / iOS
- *   cinterop staticlib，0.0.S 主線路線，純 Kotlin 版保留在
- *   kotlin-terminal branch），ANSI 顏色/cursor/alt screen/
- *   scrollback/resize 由 libvterm 處理，snapshot 逐格拉取渲染。
  * - 渲染：Canvas 依 cell 網格畫背景與文字 run，cursor 區塊 + 閃爍，
- *   未聚焦時 cursor 空心框；滑鼠滾輪捲 scrollback。
- * - 輸入分工（參照 docs/HISTORY.md 1.2 與 ref 焦點修法）：
- *   文字交平台 IME——隱藏 BasicTextField 承接組字，組字中不送出、
- *   完成才送 UTF-8；控制鍵（Ctrl/Alt/方向/F 鍵/特殊鍵）由
- *   onPreviewKeyEvent 先攔截轉 escape sequence，不進 IME。
- *   焦點：進畫面自動 requestFocus（延遲重試一次，Desktop 視窗
- *   尚未 active 時第一次常失敗）、點終端機任意處重新聚焦。
- * - 貼上：Ctrl+Shift+V / Shift+Insert（Desktop），iOS 雙擊貼上
- *   （[enableDoubleTapPaste]），bracketed paste 模式加標記，
- *   剪貼簿經 LocalClipboardManager（iOS UIPasteboard）。
- *   Selection 複製未做（已知取捨，見 emulator 檔頭）。
- * - iOS 軟體鍵盤：BasicTextField 保持 sentinel 前綴，退格刪到
- *   sentinel 以下時送 DEL（空欄位退格不會觸發 onValueChange，
- *   不做 sentinel 的話 iOS 退格永遠送不出去）；Return 送 CR；
- *   KeyboardOptions 關 autocorrect/大寫（shell 輸入不可被改字）。
- *   IME 手感未經真機驗證（simulator/真機待驗）。
+ *   未聚焦時 cursor 空心框；滑鼠滾輪 / Shift+PageUp/Down 捲 scrollback。
+ * - 輸入分工：文字交平台 IME——隱藏 BasicTextField 承接組字，組字中
+ *   不送出、完成才送 UTF-8（sentinel 前綴處理 iOS/Android 軟體鍵盤
+ *   空欄位退格，增量送出避免 Desktop 首字重複）；控制鍵由
+ *   onPreviewKeyEvent 先攔截轉 escape sequence。進畫面自動聚焦、
+ *   點終端機任意處重新聚焦（喚起軟體鍵盤）。
+ * - Selection/clipboard（三平台共用）：拖曳選取 cell 範圍（高亮顯示，
+ *   含 scrollback 行），Ctrl+Shift+C 或長按複製到剪貼簿
+ *   （LocalClipboardManager：Desktop 系統剪貼簿 / Android
+ *   ClipboardManager / iOS UIPasteboard）；Ctrl+Shift+V /
+ *   Shift+Insert / 雙擊 / 無選取時長按貼上，bracketed paste 模式
+ *   加標記。點按清除選取，送出輸入或新 scrollback 進來也清除
+ *   （絕對行號會位移，不假裝選取還對得上）。
+ * - 已知缺項：觸控滑動捲 scrollback 未做（拖曳已給 selection，
+ *   觸控捲動只有 Shift+Page 鍵；滾輪在 Desktop 可用）、mouse
+ *   reporting 未送出、hyperlink 點擊/inline image 未做。
+ *   Android/iOS IME 手感與 selection 手勢未經真機驗證。
  */
 
 /**
@@ -196,7 +196,7 @@ private fun keyLetter(key: Key): Char? = when (key) {
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-internal fun LibvtermTerminal(
+internal fun KotlinTerminal(
     terminalEmulator: TerminalEmulator,
     modifier: Modifier,
     initialFontSize: TextUnit,
@@ -205,11 +205,14 @@ internal fun LibvtermTerminal(
     keyboardEnabled: Boolean,
     enableDoubleTapPaste: Boolean = false,
 ) {
-    val emulator = terminalEmulator as LibvtermTerminalEmulator
+    val emulator = terminalEmulator as VtTerminalEmulator
     val snapshot by emulator.snapshot.collectAsState()
     val focusRequester = remember { FocusRequester() }
     var focused by remember { mutableStateOf(false) }
     var scrollOffset by remember { mutableIntStateOf(0) }
+    // Selection：(絕對行號, col)，絕對行號 = scrollback + 目前畫面索引。
+    var selStart by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var selEnd by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     // sentinel 前綴：iOS 軟體鍵盤在空欄位按退格不觸發 onValueChange，
     // 保持一個 sentinel 字元，退格刪掉它時才知道要送 DEL。
     // 游標必須在 sentinel 之後，否則打字插在 sentinel 前會被誤判
@@ -248,10 +251,16 @@ internal fun LibvtermTerminal(
         }
         lastScrollbackSize = snapshot.scrollback.size
         scrollOffset = scrollOffset.coerceAtMost(snapshot.scrollback.size)
+        if (delta != 0) {
+            selStart = null
+            selEnd = null
+        }
     }
 
     fun sendInput(bytes: ByteArray) {
         scrollOffset = 0
+        selStart = null
+        selEnd = null
         emulator.sendKeyboardInput(bytes)
         modifierManager?.ctrlActive = false
         modifierManager?.altActive = false
@@ -259,13 +268,19 @@ internal fun LibvtermTerminal(
 
     fun paste() {
         val text = clipboard.getText()?.text ?: return
-        val normalized = text.replace("\r\n", "\r").replace('\n', '\r')
-        val payload = if (snapshot.bracketedPaste) {
-            "\u001B[200~$normalized\u001B[201~"
-        } else {
-            normalized
+        sendInput(pastePayload(text, snapshot.bracketedPaste).encodeToByteArray())
+    }
+
+    fun copySelection() {
+        val start = selStart ?: return
+        val end = selEnd ?: return
+        val text = selectedText(
+            snapshot.scrollback + snapshot.rows,
+            start.first, start.second, end.first, end.second,
+        )
+        if (text.isNotEmpty()) {
+            clipboard.setText(AnnotatedString(text))
         }
-        sendInput(payload.encodeToByteArray())
     }
 
     BoxWithConstraints(
@@ -293,15 +308,50 @@ internal fun LibvtermTerminal(
             }
         }
 
+        // 螢幕座標 -> (絕對行號, col)，與 Canvas 的 visible 計算一致。
+        fun cellAt(position: Offset): Pair<Int, Int> {
+            val allSize = snapshot.scrollback.size + snapshot.rowCount
+            val endLine = (allSize - scrollOffset).coerceIn(0, allSize)
+            val startLine = (endLine - snapshot.rowCount).coerceAtLeast(0)
+            val padTop = snapshot.rowCount - (endLine - startLine)
+            val screenRow = (position.y / cellHeightPx).toInt()
+            val line = (startLine + screenRow - padTop).coerceIn(0, (allSize - 1).coerceAtLeast(0))
+            val col = (position.x / cellWidthPx).toInt()
+                .coerceIn(0, (snapshot.cols - 1).coerceAtLeast(0))
+            return line to col
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .pointerInput(keyboardEnabled) {
+                    detectDragGestures(
+                        onDragStart = { offset ->
+                            selStart = cellAt(offset)
+                            selEnd = selStart
+                            if (keyboardEnabled) {
+                                runCatching { focusRequester.requestFocus() }
+                            }
+                        },
+                        onDrag = { change, _ ->
+                            change.consume()
+                            selEnd = cellAt(change.position)
+                        },
+                    )
+                }
                 .pointerInput(keyboardEnabled) {
                     detectTapGestures(
                         onDoubleTap = {
                             if (enableDoubleTapPaste && keyboardEnabled) paste()
                         },
+                        onLongPress = {
+                            if (keyboardEnabled) {
+                                if (selStart != null) copySelection() else paste()
+                            }
+                        },
                     ) {
+                        selStart = null
+                        selEnd = null
                         if (keyboardEnabled) {
                             runCatching { focusRequester.requestFocus() }
                         }
@@ -338,6 +388,26 @@ internal fun LibvtermTerminal(
                                 topLeft = Offset(col * cellW, y),
                                 size = Size(cellW * cell.width.coerceAtLeast(1), cellH),
                             )
+                        }
+                    }
+                    // Selection 高亮（絕對行號 = start + vi）
+                    val selS = selStart
+                    val selE = selEnd
+                    if (selS != null && selE != null) {
+                        val absLine = start + vi
+                        val (lo, hi) = if (selS.first < selE.first ||
+                            (selS.first == selE.first && selS.second <= selE.second)
+                        ) selS to selE else selE to selS
+                        if (absLine in lo.first..hi.first) {
+                            val fromCol = if (absLine == lo.first) lo.second else 0
+                            val toCol = if (absLine == hi.first) hi.second else line.lastIndex
+                            if (toCol >= fromCol) {
+                                drawRect(
+                                    color = Color(0xFF264F78),
+                                    topLeft = Offset(fromCol * cellW, y),
+                                    size = Size((toCol - fromCol + 1) * cellW, cellH),
+                                )
+                            }
                         }
                     }
                     var col = 0
@@ -392,7 +462,7 @@ internal fun LibvtermTerminal(
                     val cursorWidth = cellW * (cursorCell?.width?.coerceAtLeast(1) ?: 1)
                     if (focused && cursorBlinkOn) {
                         drawRect(
-                            color = Color(TermCell.DEFAULT_FG),
+                            color = Color(VtCell.DEFAULT_FG),
                             topLeft = Offset(cx, cy),
                             size = Size(cursorWidth, cellH),
                         )
@@ -413,7 +483,7 @@ internal fun LibvtermTerminal(
                         }
                     } else if (!focused) {
                         drawRect(
-                            color = Color(TermCell.DEFAULT_FG),
+                            color = Color(VtCell.DEFAULT_FG),
                             topLeft = Offset(cx, cy),
                             size = Size(cursorWidth, cellH),
                             style = Stroke(width = 1f),
@@ -488,6 +558,12 @@ internal fun LibvtermTerminal(
                         if (!keyboardEnabled || event.type != KeyEventType.KeyDown) {
                             return@onPreviewKeyEvent false
                         }
+                        if (event.isCtrlPressed && event.isShiftPressed &&
+                            event.key == Key.C
+                        ) {
+                            copySelection()
+                            return@onPreviewKeyEvent true
+                        }
                         val isPaste = (event.isCtrlPressed && event.isShiftPressed &&
                             event.key == Key.V) ||
                             (event.isShiftPressed && event.key == Key.Insert)
@@ -533,10 +609,10 @@ internal fun LibvtermTerminal(
     }
 }
 
-private fun sameStyle(a: TermCell, b: TermCell): Boolean =
+private fun sameStyle(a: VtCell, b: VtCell): Boolean =
     a.fg == b.fg && a.bg == b.bg && a.bold == b.bold && a.dim == b.dim &&
         a.italic == b.italic && a.underline == b.underline &&
         a.strike == b.strike && a.inverse == b.inverse && a.hidden == b.hidden
 
-/** IME sentinel 前綴（見 LibvtermTerminal 檔頭 iOS 軟體鍵盤說明）。 */
+/** IME sentinel 前綴（見 KotlinTerminal 檔頭 iOS 軟體鍵盤說明）。 */
 private const val IME_SENTINEL = " "

@@ -2,7 +2,7 @@ name: Build
 
 on:
   push:
-    branches: [master]
+    branches: [master, kotlin-terminal-all]
   pull_request:
     branches: [master]
   workflow_dispatch:
@@ -80,7 +80,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          ./gradlew :shared-communication:assemble :shared:assemble -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 -PcbTermNativeCross=zigbuild -PcbTermNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain --stacktrace 2>&1 | tee /tmp/assemble.log
+          ./gradlew :shared-communication:assemble :shared:assemble -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain --stacktrace 2>&1 | tee /tmp/assemble.log
           echo "::notice::assemble done"
 
       # jvmTest（含 russh + cbssh 真連線 smoke：先起 russh_smoke_server，
@@ -135,11 +135,11 @@ jobs:
           for i in $(seq 1 30); do (echo > /dev/tcp/127.0.0.1/2225) 2>/dev/null && break; sleep 1; done
           cat /tmp/sshd-smoke/sshd.log || true
           set +e
-          RUSSH_SMOKE_PORT=2222 RUSSH_SMOKE_PORT2=2223 RUSSH_SMOKE_CERT_PORT=2224 RUSSH_SMOKE_CERT_DIR=/tmp/smoke-cert RUSSH_SMOKE_EXTAGENT=1 RUSSH_SMOKE_EXTAGENT_CERT=1 RUSSH_SMOKE_HOSTKEYS_PORT=2225 RUSSH_SMOKE_HOSTKEYS_USER=$USER RUSSH_SMOKE_HOSTKEYS_PASSWORD=smoke-pass ./gradlew :shared-communication:cleanJvmTest :shared:cleanJvmTest :shared-communication:jvmTest :shared:jvmTest -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 -PcbTermNativeCross=zigbuild -PcbTermNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain --stacktrace 2>&1 | tee /tmp/build.log
+          RUSSH_SMOKE_PORT=2222 RUSSH_SMOKE_PORT2=2223 RUSSH_SMOKE_CERT_PORT=2224 RUSSH_SMOKE_CERT_DIR=/tmp/smoke-cert RUSSH_SMOKE_EXTAGENT=1 RUSSH_SMOKE_EXTAGENT_CERT=1 RUSSH_SMOKE_HOSTKEYS_PORT=2225 RUSSH_SMOKE_HOSTKEYS_USER=$USER RUSSH_SMOKE_HOSTKEYS_PASSWORD=smoke-pass ./gradlew :shared-communication:cleanJvmTest :shared:cleanJvmTest :shared-communication:jvmTest :shared:jvmTest -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain --stacktrace 2>&1 | tee /tmp/build.log
           RC=${PIPESTATUS[0]}
           set -e
           echo "::notice::gradle rc=$RC"
-          echo "::notice::markers termlib=$(grep -c DESKTOP-TERMLIB-TEST-OK /tmp/build.log) connect=$(grep -c DESKTOP-CONNECT-TEST-OK /tmp/build.log) knownhosts=$(grep -c DESKTOP-KNOWN-HOSTS-OK /tmp/build.log) hostkey=$(grep -c HOSTKEY-VERIFIER-DEBUG-OK /tmp/build.log) skip=$(grep -c DESKTOP-CONNECT-SKIP /tmp/build.log)"
+          echo "::notice::markers kotlin-terminal=$(grep -c DESKTOP-KOTLIN-TERMINAL-OK /tmp/build.log) connect=$(grep -c DESKTOP-CONNECT-TEST-OK /tmp/build.log) knownhosts=$(grep -c DESKTOP-KNOWN-HOSTS-OK /tmp/build.log) hostkey=$(grep -c HOSTKEY-VERIFIER-DEBUG-OK /tmp/build.log) skip=$(grep -c DESKTOP-CONNECT-SKIP /tmp/build.log)"
           grep -E "(RUSSH|CBSSH)-SMOKE-[A-Z0-9-]+-OK|DESKTOP-[A-Z-]+-OK|HOSTKEY-VERIFIER-[A-Z-]+-OK|CBSSH-SMOKE-INFO|SMOKE-DEBUG|russh-ffi:|FAILED|tests completed" /tmp/build.log | head -40 | while IFS= read -r line; do echo "::notice::$line"; done
           if [ $RC -eq 0 ]; then grep -q "CBSSH-SMOKE-JUMP-OK" /tmp/build.log || { echo "::error::cbssh jump smoke 未執行（缺 JUMP-OK）"; exit 1; }; fi
           if [ $RC -eq 0 ]; then grep -q "RUSSH-SMOKE-CHANNEL-OK" /tmp/build.log || { echo "::error::russh channel smoke 未執行（缺 RUSSH-SMOKE-CHANNEL-OK）"; exit 1; }; fi
@@ -160,7 +160,8 @@ jobs:
           if [ $RC -eq 0 ]; then grep -q "RUSSH-SMOKE-PROXY-OK" /tmp/build.log || { echo "::error::russh proxy 連出 smoke 未執行（缺 RUSSH-SMOKE-PROXY-OK）"; exit 1; }; fi
           if [ $RC -eq 0 ]; then grep -q "CBSSH-SMOKE-BATCH6-OK" /tmp/build.log || { echo "::error::cbssh batch6 proxy smoke 未執行（缺 CBSSH-SMOKE-BATCH6-OK）"; exit 1; }; fi
           if [ $RC -eq 0 ]; then grep -q "CBSSH-SMOKE-PROXY-OK" /tmp/build.log || { echo "::error::cbssh proxy 連出 smoke 未執行（缺 CBSSH-SMOKE-PROXY-OK）"; exit 1; }; fi
-          if [ $RC -eq 0 ]; then grep -q "DESKTOP-TERMLIB-TEST-OK" /tmp/build.log || { echo "::error::Desktop termlib JVM 測試未執行（缺 DESKTOP-TERMLIB-TEST-OK）"; exit 1; }; fi
+          if [ $RC -eq 0 ]; then grep -q "DESKTOP-KOTLIN-TERMINAL-OK" /tmp/build.log || { echo "::error::Desktop 純 Kotlin 終端機測試未執行（缺 DESKTOP-KOTLIN-TERMINAL-OK）"; exit 1; }; fi
+          if [ $RC -eq 0 ]; then grep -q "KOTLIN-TERMINAL-COMMON-OK" /tmp/build.log || { echo "::error::emulator commonTest 未執行（缺 KOTLIN-TERMINAL-COMMON-OK）"; exit 1; }; fi
           if [ $RC -eq 0 ]; then grep -q "DESKTOP-CONNECT-TEST-OK" /tmp/build.log || { echo "::error::Desktop UI 連線路徑測試未執行（缺 DESKTOP-CONNECT-TEST-OK）"; exit 1; }; fi
           if [ $RC -eq 0 ]; then grep -q "DESKTOP-CONNECT-ERROR-OK" /tmp/build.log || { echo "::error::Desktop 連線錯誤顯示測試未執行（缺 DESKTOP-CONNECT-ERROR-OK）"; exit 1; }; fi
           if [ $RC -eq 0 ]; then grep -q "DESKTOP-KNOWN-HOSTS-OK" /tmp/build.log || { echo "::error::known-hosts 第二次連線免 prompt 測試未執行（缺 DESKTOP-KNOWN-HOSTS-OK）"; exit 1; }; fi
@@ -190,23 +191,14 @@ jobs:
           done
           SHARED_JAR=$(find shared/build -path "*jvm*" -name "*.jar" | head -1)
           echo "SHARED_JAR=$SHARED_JAR"
-          for cls in org/connectbot/terminal/ui/LibvtermTerminalEmulator.class org/connectbot/terminal/ui/TermSnapshot.class org/connectbot/terminal/ui/Terminal_jvmKt.class org/connectbot/terminal/ui/LibvtermTerminalKt.class org/connectbot/terminal/TerminalNative.class; do
+          # 純 Kotlin 終端機（kotlin-terminal-all）：jar 含 Vt emulator/
+          # 渲染，不得含 libvterm JNI native 與 Libvterm classes。
+          for cls in org/connectbot/terminal/ui/VtTerminalEmulator.class org/connectbot/terminal/ui/VtSnapshot.class org/connectbot/terminal/ui/KotlinTerminalKt.class org/connectbot/terminal/ui/TerminalKt.class; do
             unzip -l "$SHARED_JAR" | grep -q "$cls" || { echo "::error::shared JVM jar 缺 $cls"; unzip -l "$SHARED_JAR" | grep terminal || true; exit 1; }
             echo "shared jar contains $cls"
           done
-          # 純 Kotlin VT emulator 已抽到 kotlin-terminal branch，主線 jar 不得再含
-          if unzip -l "$SHARED_JAR" | grep -q "VtTerminalEmulator"; then echo "::error::shared JVM jar 仍含純 Kotlin VtTerminalEmulator"; exit 1; fi
-          # Desktop libvterm JNI 五 target 進 shared JVM jar（0.0.S）
-          for entry in native/windows-x86_64/jni_cb_term.dll native/linux-x86_64/libjni_cb_term.so native/linux-aarch64/libjni_cb_term.so native/macos-x86_64/libjni_cb_term.dylib native/macos-aarch64/libjni_cb_term.dylib; do
-            unzip -l "$SHARED_JAR" | grep -q "$entry" || { echo "::error::shared JVM jar 缺 $entry"; unzip -l "$SHARED_JAR" | grep native/ || true; exit 1; }
-            echo "shared jar contains $entry"
-          done
-          for f in shared/build/generated/cbTermNative/jvmResources/native/*/jni_cb_term.dll shared/build/generated/cbTermNative/jvmResources/native/*/*.dylib shared/build/generated/cbTermNative/jvmResources/native/*/*.so; do
-            grep -aq "Java_org_connectbot_terminal_TerminalNative_nativeInit" "$f" || { echo "::error::$f 缺 JNI nativeInit symbol"; exit 1; }
-            grep -aq "Java_org_connectbot_terminal_TerminalNative_nativeGetCell" "$f" || { echo "::error::$f 缺 JNI nativeGetCell symbol"; exit 1; }
-            echo "cb_term JNI symbols ok: $f"
-          done
-          echo "::notice::native artifacts verified: AAR jniLibs + russh JVM jar 五 target + cb_term shared jar 五 target + JNI symbols + Desktop libvterm classes"
+          if unzip -l "$SHARED_JAR" | grep -qE "jni_cb_term|Libvterm|TerminalNative"; then echo "::error::shared JVM jar 仍含 libvterm native/classes（純 Kotlin branch 不應有）"; unzip -l "$SHARED_JAR" | grep -E "jni_cb_term|Libvterm|TerminalNative"; exit 1; fi
+          echo "::notice::native artifacts verified: AAR jniLibs + russh JVM jar 五 target + JNI symbols + shared 純 Kotlin 終端機 classes（無 cb_term）"
 
       # 上傳產物供檢查（先前只有 JitPack publish、CI 無 artifact 無法驗證）。
       - name: Upload native + jar artifacts
@@ -214,13 +206,6 @@ jobs:
         with:
           name: russh-native-jvm
           path: shared-communication/build/generated/russhNative/jvmResources/native/**
-          if-no-files-found: error
-
-      - name: Upload cb_term native artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: cb-term-native-jvm
-          path: shared/build/generated/cbTermNative/jvmResources/native/**
           if-no-files-found: error
 
       - name: Upload JVM jar artifact
@@ -235,7 +220,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          ./gradlew :shared-communication:publishToMavenLocal :shared:publishToMavenLocal -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 -PcbTermNativeCross=zigbuild -PcbTermNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain --stacktrace 2>&1 | tee /tmp/publish.log
+          ./gradlew :shared-communication:publishToMavenLocal :shared:publishToMavenLocal -PrusshNativeCross=zigbuild -PrusshNativeRequired=windows-x86_64,linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64 --console=plain --stacktrace 2>&1 | tee /tmp/publish.log
 
       # 失敗時把錯誤摘要打成 annotation，未登入也查得到原因（log 本身要登入）。
       - name: Surface failure summary
@@ -246,7 +231,7 @@ jobs:
             [ -f "$f" ] || continue
             # 單一 annotation（%0A 換行）避免每步 annotation 上限吃掉後段；
             # 取尾段，真正的 FAILURE 細節在 log 後面。
-            msg=$({ grep -E "^e: |Execution failed|Caused by|error(\[|:)|FAILED|FAILURE:|not found|No such|What went wrong|Process .* finished|requires|issues were found|cargo output tail|cb_term native|linker|undefined|dlltool|collect2|ld\.lld|clang.*error" -A 6 "$f" || true; } | tail -100 | sed 's/%/%25/g' | paste -sd'|' - | sed 's/|/%0A/g')
+            msg=$({ grep -E "^e: |Execution failed|Caused by|error(\[|:)|FAILED|FAILURE:|not found|No such|What went wrong|Process .* finished|requires|issues were found|cargo output tail|linker|undefined|dlltool|collect2|ld\.lld|clang.*error" -A 6 "$f" || true; } | tail -100 | sed 's/%/%25/g' | paste -sd'|' - | sed 's/|/%0A/g')
             [ -n "$msg" ] && echo "::error file=$f::$msg"
           done
           exit 0
@@ -288,15 +273,9 @@ jobs:
           name: russh-native-jvm
           path: prebuilt
 
-      - name: Download cb_term cross native artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: cb-term-native-jvm
-          path: prebuilt-cbterm
-
       - name: List prebuilt native
         shell: bash
-        run: find prebuilt prebuilt-cbterm -type f | sort
+        run: find prebuilt -type f | sort
 
       # smoke server 在 host 上建（server 本身不是驗證對象，client dll/dylib 才是）。
       - name: Build smoke server (host)
@@ -330,10 +309,11 @@ jobs:
           for marker in RUSSH-SMOKE-BATCH4-OK RUSSH-SMOKE-EXTAGENT-OK RUSSH-SMOKE-EXTAGENT-CERT-OK RUSSH-SMOKE-SFTP-OK CBSSH-SMOKE-SFTP-OK RUSSH-SMOKE-BATCH6-OK RUSSH-SMOKE-X11-OK RUSSH-SMOKE-UNIX-OK RUSSH-SMOKE-PROXY-OK CBSSH-SMOKE-BATCH6-OK CBSSH-SMOKE-PROXY-OK; do
             grep -q "$marker" /tmp/test.log || { echo "::error::macOS smoke 未見 $marker"; exit 1; }
           done
-          # Desktop libvterm JNI：cross 產出的 dylib 在真 macOS runner 載入跑終端機測試
-          ./gradlew :shared:jvmTest -PcbTermNativePrebuiltDir=$GITHUB_WORKSPACE/prebuilt-cbterm -PcbTermNativeRequired=${{ matrix.required }} --console=plain --stacktrace 2>&1 | tee /tmp/test-cbterm.log
-          grep -q "DESKTOP-TERMLIB-TEST-OK" /tmp/test-cbterm.log || { echo "::error::macOS cb_term dylib 載入測試未執行（缺 DESKTOP-TERMLIB-TEST-OK）"; exit 1; }
-          echo "::notice::macOS cross cb_term dylib smoke OK"
+          # Desktop 純 Kotlin 終端機在真 macOS runner 跑 jvmTest（無 native）
+          ./gradlew :shared:jvmTest --console=plain --stacktrace 2>&1 | tee /tmp/test-kotlin-terminal.log
+          grep -q "DESKTOP-KOTLIN-TERMINAL-OK" /tmp/test-kotlin-terminal.log || { echo "::error::macOS 純 Kotlin 終端機測試未執行（缺 DESKTOP-KOTLIN-TERMINAL-OK）"; exit 1; }
+          grep -q "KOTLIN-TERMINAL-COMMON-OK" /tmp/test-kotlin-terminal.log || { echo "::error::macOS commonTest 未執行（缺 KOTLIN-TERMINAL-COMMON-OK）"; exit 1; }
+          echo "::notice::macOS kotlin-terminal jvmTest OK"
 
       - name: Run russh smoke with cross native (Windows)
         if: runner.os == 'Windows'
@@ -375,11 +355,12 @@ jobs:
             if (-not (Select-String -Path test.log -Pattern "CBSSH-SMOKE-BATCH6-OK" -Quiet)) { Write-Host "::error::windows smoke 未見 CBSSH BATCH6-OK"; exit 1 }
             if (-not (Select-String -Path test.log -Pattern "CBSSH-SMOKE-PROXY-OK" -Quiet)) { Write-Host "::error::windows smoke 未見 CBSSH PROXY-OK"; exit 1 }
             Write-Host "::notice::windows cross dll smoke OK"
-            # Desktop libvterm JNI：mingw cross 產出的 dll 在真 Windows runner 載入跑終端機測試
-            .\gradlew.bat :shared:jvmTest "-PcbTermNativePrebuiltDir=$env:GITHUB_WORKSPACE/prebuilt-cbterm" "-PcbTermNativeRequired=${{ matrix.required }}" --console=plain --stacktrace 2>&1 | Tee-Object -FilePath test-cbterm.log
+            # Desktop 純 Kotlin 終端機在真 Windows runner 跑 jvmTest（無 native）
+            .\gradlew.bat :shared:jvmTest --console=plain --stacktrace 2>&1 | Tee-Object -FilePath test-kotlin-terminal.log
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            if (-not (Select-String -Path test-cbterm.log -Pattern "DESKTOP-TERMLIB-TEST-OK" -Quiet)) { Write-Host "::error::windows cb_term dll 載入測試未執行（缺 DESKTOP-TERMLIB-TEST-OK）"; exit 1 }
-            Write-Host "::notice::windows cross cb_term dll smoke OK"
+            if (-not (Select-String -Path test-kotlin-terminal.log -Pattern "DESKTOP-KOTLIN-TERMINAL-OK" -Quiet)) { Write-Host "::error::windows 純 Kotlin 終端機測試未執行（缺 DESKTOP-KOTLIN-TERMINAL-OK）"; exit 1 }
+            if (-not (Select-String -Path test-kotlin-terminal.log -Pattern "KOTLIN-TERMINAL-COMMON-OK" -Quiet)) { Write-Host "::error::windows commonTest 未執行（缺 KOTLIN-TERMINAL-COMMON-OK）"; exit 1 }
+            Write-Host "::notice::windows kotlin-terminal jvmTest OK"
           } finally {
             Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
             Stop-Process -Id $server2.Id -Force -ErrorAction SilentlyContinue
@@ -391,7 +372,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          for f in /tmp/test.log /tmp/test-cbterm.log test.log test-cbterm.log smoke-server.log; do
+          for f in /tmp/test.log /tmp/test-kotlin-terminal.log test.log test-kotlin-terminal.log smoke-server.log; do
             [ -f "$f" ] || continue
             msg=$(grep -E "FAILED|FAILURE|error|Error|Exception|UnsatisfiedLink" -A 4 "$f" | tail -60 | sed 's/%/%25/g' | paste -sd'|' - | sed 's/|/%0A/g')
             [ -n "$msg" ] && echo "::error file=$f::$msg"
@@ -399,8 +380,8 @@ jobs:
           exit 0
 
   # Android emulator（KVM）instrumented 驗證：cbssh/russh 引擎在 Android
-  # 載入並真連 CI host 的 SSH smoke server（10.0.2.2:2222），termlib
-  # 基本檢查。emulator 證據不等於實機；失敗不遮，annotation 寫死因。
+  # 載入並真連 CI host 的 SSH smoke server（10.0.2.2:2222），純 Kotlin
+  # emulator 基本檢查。emulator 證據不等於實機；失敗不遮，annotation 寫死因。
   android-emulator:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -486,8 +467,8 @@ jobs:
           done
           exit 0
 
-  # iOS（0.0.V）：macOS runner 上開 iosArm64/iosSimulatorArm64 target，
-  # russh cinterop staticlib + libvterm staticlib（cb_term）真編譯，
+  # iOS：macOS runner 上開 iosArm64/iosSimulatorArm64 target，
+  # russh cinterop staticlib 真編譯（終端機純 Kotlin 無 cb_term），
   # simulator test 真連 host smoke server，framework link，
   # publishToMavenLocal 驗證 iOS klib 產物（JitPack 是 Linux，
   # 產不出 iOS variant；iOS klib 以本 job artifact 為證據）。
@@ -528,24 +509,6 @@ jobs:
           xcodebuild -version
           xcrun simctl list devices available | head -20
 
-      # cb_term C ABI host 測試：不需 iOS SDK，先證明 wrapper 邏輯。
-      - name: cb_term host test
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p /tmp/cbterm-obj
-          for src in encoding keyboard mouse parser pen screen state unicode vterm; do
-            clang -O2 -Ishared/src/jvmMain/cpp/libvterm/include \
-              -c "shared/src/jvmMain/cpp/libvterm/src/$src.c" -o "/tmp/cbterm-obj/$src.o"
-          done
-          clang++ -std=c++17 -O2 -Ishared/src/iosMain/cpp \
-            -Ishared/src/jvmMain/cpp/libvterm/include \
-            shared/src/iosMain/cpp/host-test/cb_term_host_test.cpp \
-            shared/src/iosMain/cpp/cb_term.cpp /tmp/cbterm-obj/*.o \
-            -o /tmp/cb_term_host_test
-          /tmp/cb_term_host_test | tee /tmp/cb-term-host.log
-          grep -q "CB-TERM-HOST-TEST-OK" /tmp/cb-term-host.log
-
       - name: Build and start SSH smoke server (host)
         shell: bash
         run: |
@@ -563,7 +526,7 @@ jobs:
           grep -q SMOKE-SERVER-LISTENING /tmp/smoke-server.log
           grep -q SMOKE-SERVER-LISTENING /tmp/smoke-cert-server.log
 
-      # simulator test（russh 真連線 + cbssh 不支援 + libvterm emulator）
+      # simulator test（russh 真連線 + cbssh 不支援 + 純 Kotlin emulator）
       # + iosArm64 編譯 + framework link（simulator/device 兩份）。
       # SIMCTL_CHILD_ 前綴讓 simctl spawn 把 port 傳進 simulator test 程序。
       - name: iOS simulator tests + framework link
@@ -587,7 +550,7 @@ jobs:
             | head -30 | while IFS= read -r line; do echo "::notice::$line"; done
           find shared/build/test-results shared-communication/build/test-results -type f 2>/dev/null | head -20
           if [ $RC -eq 0 ]; then
-            for marker in IOS-CAPABILITIES-OK IOS-CBSSH-UNSUPPORTED-OK IOS-RUSSH-SMOKE-OK IOS-RUSSH-BATCH2-OK IOS-RUSSH-CHANNEL-OK IOS-RUSSH-BATCH3-OK IOS-RUSSH-JUMP-OK IOS-RUSSH-BATCH4-OK IOS-RUSSH-SFTP-OK IOS-RUSSH-BATCH6-OK IOS-LIBVTERM-TEST-OK; do
+            for marker in IOS-CAPABILITIES-OK IOS-CBSSH-UNSUPPORTED-OK IOS-RUSSH-SMOKE-OK IOS-RUSSH-BATCH2-OK IOS-RUSSH-CHANNEL-OK IOS-RUSSH-BATCH3-OK IOS-RUSSH-JUMP-OK IOS-RUSSH-BATCH4-OK IOS-RUSSH-SFTP-OK IOS-RUSSH-BATCH6-OK IOS-KOTLIN-TERMINAL-OK; do
               grep -rq "$marker" /tmp/ios-build.log shared/build/test-results \
                 shared-communication/build/test-results 2>/dev/null \
                 || { echo "::error::iOS marker 缺失: $marker（測試未執行或被跳過）"; exit 1; }
@@ -636,7 +599,7 @@ jobs:
         if: failure()
         shell: bash
         run: |
-          for f in /tmp/cargo-ios.log /tmp/ios-build.log /tmp/ios-publish.log /tmp/cb-term-host.log /tmp/smoke-server.log; do
+          for f in /tmp/cargo-ios.log /tmp/ios-build.log /tmp/ios-publish.log /tmp/smoke-server.log; do
             [ -f "$f" ] || continue
             msg=$({ grep -E "^e: |error:|FAILED|FAILURE:|What went wrong|Caused by|undefined|Undefined symbols|linker|Could not|Unresolved|Exception" -A 6 "$f" || true; } | tail -100 | sed 's/%/%25/g' | paste -sd'|' - | sed 's/|/%0A/g')
             [ -n "$msg" ] && echo "::error file=$f::$msg"

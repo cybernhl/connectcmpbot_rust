@@ -6,22 +6,17 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.sp
 
 /**
- * Terminal 抽象層（階段 2）。
+ * Terminal 抽象層（kotlin-terminal-all branch，0.A.E-kt）。
  *
- * 真 termlib（org.connectbot:termlib，Apache-2.0，libvterm native）目前只有
- * Android artifact，沒有 KMP variant（已同步的 connectbot fork 也是以
- * Maven 依賴 org.connectbot:termlib:0.4.0 引入，repo 內沒有 termlib 原始碼）。
- * 因此本層以 expect/actual 切分：
- * - Android：actual 接真 termlib（TerminalEmulatorFactory + Compose Terminal）。
- * - JVM/Desktop：actual 為 libvterm JNI（0.0.S 主線路線調整，見
- *   libvtermMain LibvtermTerminalEmulator 檔頭；0.0.P–0.0.R 的純
- *   Kotlin VT emulator 保留在 `kotlin-terminal` branch）：ANSI
- *   顏色/cursor/alt screen/scrollback/resize 由 libvterm 處理（與
- *   Android 同一 emulator 行為），Canvas 渲染，IME 文字與控制鍵
- *   分工。selection/inline image 等未接項標明於 emulator 檔頭。
- * - iOS（0.0.V）：actual 為 libvterm staticlib cinterop（cb_term
- *   C ABI，邏輯對齊 Terminal.cpp），emulator/渲染與 Desktop 共用
- *   libvtermMain，不用純 Kotlin emulator。
+ * 本 branch 全平台純 Kotlin emulator：Desktop(JVM)/Android/iOS 共用
+ * commonMain 的 [VtTerminalEmulator] + [KotlinTerminal] Canvas 渲染，
+ * 取代主線 master 的 libvterm JNI（Desktop）、真 termlib AAR
+ * （Android）、libvterm cinterop staticlib（iOS）。因此不再需要
+ * expect/actual 切分 emulator/渲染；平台差異只剩 [TermLock] actual
+ * （JVM/Android synchronized、iOS NSLock）與各平台 IME/剪貼簿由
+ * Compose common API 承接（BasicTextField / LocalClipboardManager）。
+ * libvterm/termlib 原始碼（cpp/）保留在 repo 但不參與建置，
+ * 切回 master 即恢復主線路線。
  */
 
 /** 對齊真 termlib 的 DelKeyMode（sealed class 的 Delete/Backspace）。 */
@@ -51,9 +46,8 @@ class DefaultModifierManager : ModifierManager {
 }
 
 /**
- * Terminal emulator 抽象。Android 實作委派真 termlib（libvterm）；
- * JVM 實作同為 libvterm 經 JNI（五 target native 進 JVM jar），
- * iOS 同為 libvterm 經 cinterop staticlib。
+ * Terminal emulator 抽象。本 branch 三平台實作皆為純 Kotlin
+ * [VtTerminalEmulator]（commonMain 同一份）。
  */
 interface TerminalEmulator {
     val rows: Int
@@ -68,13 +62,19 @@ interface TerminalEmulator {
     fun resize(columns: Int, rows: Int)
 }
 
-expect fun createTerminalEmulator(
+fun createTerminalEmulator(
     initialRows: Int,
     initialCols: Int,
     onKeyboardInput: (ByteArray) -> Unit,
     onBell: () -> Unit,
     onProgressChange: (ProgressState, Int) -> Unit,
-): TerminalEmulator
+): TerminalEmulator = VtTerminalEmulator(
+    initialRows = initialRows,
+    initialCols = initialCols,
+    onKeyboardInput = onKeyboardInput,
+    onBell = onBell,
+    onProgressChange = onProgressChange,
+)
 
 object TerminalEmulatorFactory {
     fun create(
@@ -92,13 +92,27 @@ object TerminalEmulatorFactory {
     )
 }
 
-/** Compose Terminal 元件。Android 為真 termlib 元件；JVM/iOS 為 Canvas 真終端機渲染（共用）。 */
+/**
+ * Compose Terminal 元件：三平台共用 Canvas 渲染（[KotlinTerminal]）。
+ * 雙擊貼上三平台皆啟用（主線只有 iOS；Desktop/Android 另有
+ * Ctrl+Shift+V / 長按貼上，雙擊貼上為本 branch 行為差異）。
+ */
 @Composable
-expect fun Terminal(
+fun Terminal(
     terminalEmulator: TerminalEmulator,
     modifier: Modifier = Modifier,
     initialFontSize: TextUnit = 12.sp,
     modifierManager: ModifierManager? = null,
     delKeyMode: DelKeyMode = DelKeyMode.Delete,
     keyboardEnabled: Boolean = true,
-)
+) {
+    KotlinTerminal(
+        terminalEmulator = terminalEmulator,
+        modifier = modifier,
+        initialFontSize = initialFontSize,
+        modifierManager = modifierManager,
+        delKeyMode = delKeyMode,
+        keyboardEnabled = keyboardEnabled,
+        enableDoubleTapPaste = true,
+    )
+}
