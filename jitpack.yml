@@ -15,6 +15,7 @@
 jdk:
   - openjdk21
 before_install:
+  - git clone --depth 1 --branch 0.0.B https://github.com/cybernhl/russh-ffi.git russh-ffi
   - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
   - export PATH="$HOME/.cargo/bin:$PATH" && rustup target add aarch64-linux-android x86_64-linux-android && cargo --version
   - |

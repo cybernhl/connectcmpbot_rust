@@ -9,7 +9,7 @@ plugins {
 // JitPack 發布：版號字母遞增（0.0.A 起步），正式版號由專案主人自己改。
 // JitPack 以 git tag 為版本，座標 com.github.cybernhl.connectcmpbot_rust:shared-communication:<tag>。
 group = "com.github.cybernhl.connectcmpbot_rust"
-version = "0.A.E"
+version = "0.A.F"
 
 val isMacHost: Boolean =
     System.getProperty("os.name").lowercase().contains("mac")
@@ -143,26 +143,10 @@ val russhFfiFile: java.io.File = run {
     when {
         override != null -> layout.projectDirectory.dir(override).asFile
         local.resolve("Cargo.toml").exists() -> local
-        else -> {
-            val dest = layout.buildDirectory.dir("russh-ffi-src").get().asFile
-            val extracted = dest.resolve("russh-ffi-$russhFfiVersion")
-            if (!extracted.resolve("Cargo.toml").exists()) {
-                dest.mkdirs()
-                val tarball = dest.resolve("russh-ffi-$russhFfiVersion.tar.gz")
-                val dl = ProcessBuilder(
-                    "curl", "-sL",
-                    "https://codeload.github.com/cybernhl/russh-ffi/tar.gz/refs/tags/$russhFfiVersion",
-                    "-o", tarball.absolutePath,
-                ).redirectErrorStream(true).start()
-                check(dl.waitFor() == 0 && tarball.length() > 0) {
-                    "russh-ffi $russhFfiVersion tarball 下載失敗"
-                }
-                val proc = ProcessBuilder("tar", "-xzf", tarball.absolutePath, "-C", dest.absolutePath)
-                    .redirectErrorStream(true).start()
-                check(proc.waitFor() == 0) { "russh-ffi $russhFfiVersion tarball 解開失敗" }
-            }
-            extracted
-        }
+        else -> error(
+            "russh-ffi 不存在：clone cybernhl/russh-ffi $russhFfiVersion 到 russh-ffi/，" +
+                "或 -PrusshFfiDir=<path>（CI/JitPack 已自動 checkout/clone）"
+        )
     }
 }
 val russhFfiDir = objects.directoryProperty().apply { set(russhFfiFile) }
