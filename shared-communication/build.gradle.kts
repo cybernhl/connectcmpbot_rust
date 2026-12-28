@@ -9,7 +9,7 @@ plugins {
 // JitPack 發布：版號字母遞增（0.0.A 起步），正式版號由專案主人自己改。
 // JitPack 以 git tag 為版本，座標 com.github.cybernhl.connectcmpbot_rust:shared-communication:<tag>。
 group = "com.github.cybernhl.connectcmpbot_rust"
-version = "0.A.D"
+version = "0.A.E"
 
 val isMacHost: Boolean =
     System.getProperty("os.name").lowercase().contains("mac")
@@ -131,7 +131,37 @@ kotlin {
 
 val russhNativeEnabled: Boolean =
     providers.gradleProperty("russhNative").map { it.toBoolean() }.getOrElse(true)
-val russhFfiDir = rootProject.layout.projectDirectory.dir("russh-ffi")
+// russh-ffi 已抽獨立 repo（cybernhl/russh-ffi，2026-12-28）：
+// - CI 以 actions/checkout 釘版到 russh-ffi/（原路徑）
+// - 本機可用 -PrusshFfiDir=<path> 指 checkout
+// - 皆無時（JitPack）下載釘版 tag source tarball 到 build/ 解開
+val russhFfiVersion: String =
+    providers.gradleProperty("russhFfiVersion").getOrElse("0.0.B")
+val russhFfiDir = run {
+    val override = providers.gradleProperty("russhFfiDir").orNull
+    val local = rootProject.layout.projectDirectory.dir("russh-ffi")
+    when {
+        override != null -> layout.projectDirectory.dir(override)
+        local.asFile.resolve("Cargo.toml").exists() -> local
+        else -> {
+            val dest = layout.buildDirectory.dir("russh-ffi-src").get().asFile
+            val marker = dest.resolve("russh-ffi-$russhFfiVersion/Cargo.toml")
+            if (!marker.exists()) {
+                dest.mkdirs()
+                val tarball = dest.resolve("russh-ffi-$russhFfiVersion.tar.gz")
+                java.net.URI(
+                    "https://codeload.github.com/cybernhl/russh-ffi/tar.gz/refs/tags/$russhFfiVersion"
+                ).toURL().openStream().use { input ->
+                    tarball.outputStream().use { input.copyTo(it) }
+                }
+                val proc = ProcessBuilder("tar", "-xzf", tarball.absolutePath, "-C", dest.absolutePath)
+                    .redirectErrorStream(true).start()
+                check(proc.waitFor() == 0) { "russh-ffi $russhFfiVersion tarball 解開失敗" }
+            }
+            layout.buildDirectory.dir("russh-ffi-src/russh-ffi-$russhFfiVersion").get()
+        }
+    }
+}
 val russhTargetDir = layout.buildDirectory.dir("russh-ffi-target")
 val generatedJvmNative = layout.buildDirectory.dir("generated/russhNative/jvmResources")
 // AGP KMP library 慣例：src/androidMain/jniLibs 會進 AAR；cargo 產物寫這裡（gitignore）。

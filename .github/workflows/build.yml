@@ -18,6 +18,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # russh-ffi 已抽獨立 repo（2026-12-28），釘版 checkout 到原路徑
+      - name: Checkout russh-ffi 0.0.B
+        uses: actions/checkout@v4
+        with:
+          repository: cybernhl/russh-ffi
+          ref: 0.0.B
+          path: russh-ffi
+
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
@@ -270,6 +278,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # russh-ffi 已抽獨立 repo（2026-12-28），釘版 checkout 到原路徑
+      - name: Checkout russh-ffi 0.0.B
+        uses: actions/checkout@v4
+        with:
+          repository: cybernhl/russh-ffi
+          ref: 0.0.B
+          path: russh-ffi
+
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
@@ -408,6 +424,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # russh-ffi 已抽獨立 repo（2026-12-28），釘版 checkout 到原路徑
+      - name: Checkout russh-ffi 0.0.B
+        uses: actions/checkout@v4
+        with:
+          repository: cybernhl/russh-ffi
+          ref: 0.0.B
+          path: russh-ffi
+
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
@@ -501,6 +525,14 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      # russh-ffi 已抽獨立 repo（2026-12-28），釘版 checkout 到原路徑
+      - name: Checkout russh-ffi 0.0.B
+        uses: actions/checkout@v4
+        with:
+          repository: cybernhl/russh-ffi
+          ref: 0.0.B
+          path: russh-ffi
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4

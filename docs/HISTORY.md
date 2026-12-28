@@ -149,3 +149,12 @@ byte stream），再擴充 SSH 可插拔介面，把 cbssh 也納入 capability
 - publickey 認證 UI 未接 adapter（callbacks 介面已備）；
   密碼持久化安全儲存未做（現程序內記憶體，關閉即失）；
   known-hosts 已接 Room 記錄，管理/刪除 UI 未做。
+
+## russh-ffi 抽獨立 repo（2026-12-28）
+
+ffi 六批補齊測穩定後，依定案抽出為
+[cybernhl/russh-ffi](https://github.com/cybernhl/russh-ffi)
+（版號 0.0.B 起（0.0.A CI symbol 檢查誤殺燒版），來源 master 3e18fdc / 0.A.D）。本 repo 不再內嵌
+crate：CI 以 actions/checkout 釘版到 russh-ffi/，JitPack/本機無
+目錄時 Gradle 下載釘版 tag tarball（-PrusshFfiVersion /
+-PrusshFfiDir 可覆寫）。connectcmpbot 版號 0.A.E。
