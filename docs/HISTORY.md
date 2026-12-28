@@ -155,6 +155,9 @@ byte stream），再擴充 SSH 可插拔介面，把 cbssh 也納入 capability
 ffi 六批補齊測穩定後，依定案抽出為
 [cybernhl/russh-ffi](https://github.com/cybernhl/russh-ffi)
 （版號 0.0.B 起（0.0.A CI symbol 檢查誤殺燒版），來源 master 3e18fdc / 0.A.D）。本 repo 不再內嵌
-crate：CI 以 actions/checkout 釘版到 russh-ffi/，JitPack/本機無
-目錄時 Gradle 下載釘版 tag tarball（-PrusshFfiVersion /
--PrusshFfiDir 可覆寫）。connectcmpbot 版號 0.A.E。
+crate：CI 以 actions/checkout 釘版到 russh-ffi/，JitPack
+before_install clone 釘版 tag，本機以 -PrusshFfiDir=<path> 指
+checkout 或 clone 到 russh-ffi/（缺目錄時 Gradle 明確報錯）。
+connectcmpbot 版號 0.A.F（0.A.E 燒版勿 depend），JitPack
+0.A.F ok、shared-communication-jvm jar 含五 native 實下載驗證，
+AppDemo 已升 0.A.F。
