@@ -137,7 +137,7 @@ val russhNativeEnabled: Boolean =
 // - 皆無時（JitPack）下載釘版 tag source tarball 到 build/ 解開
 val russhFfiVersion: String =
     providers.gradleProperty("russhFfiVersion").getOrElse("0.0.B")
-val russhFfiDir = run {
+val russhFfiDir: org.gradle.api.file.Directory = run {
     val override = providers.gradleProperty("russhFfiDir").orNull
     val local = rootProject.layout.projectDirectory.dir("russh-ffi")
     when {
@@ -149,10 +149,13 @@ val russhFfiDir = run {
             if (!marker.exists()) {
                 dest.mkdirs()
                 val tarball = dest.resolve("russh-ffi-$russhFfiVersion.tar.gz")
-                java.net.URI(
-                    "https://codeload.github.com/cybernhl/russh-ffi/tar.gz/refs/tags/$russhFfiVersion"
-                ).toURL().openStream().use { input ->
-                    tarball.outputStream().use { input.copyTo(it) }
+                val dl = ProcessBuilder(
+                    "curl", "-sL",
+                    "https://codeload.github.com/cybernhl/russh-ffi/tar.gz/refs/tags/$russhFfiVersion",
+                    "-o", tarball.absolutePath,
+                ).redirectErrorStream(true).start()
+                check(dl.waitFor() == 0 && tarball.length() > 0) {
+                    "russh-ffi $russhFfiVersion tarball 下載失敗"
                 }
                 val proc = ProcessBuilder("tar", "-xzf", tarball.absolutePath, "-C", dest.absolutePath)
                     .redirectErrorStream(true).start()
