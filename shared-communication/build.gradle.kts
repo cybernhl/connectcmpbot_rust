@@ -137,16 +137,16 @@ val russhNativeEnabled: Boolean =
 // - 皆無時（JitPack）下載釘版 tag source tarball 到 build/ 解開
 val russhFfiVersion: String =
     providers.gradleProperty("russhFfiVersion").getOrElse("0.0.B")
-val russhFfiDir: org.gradle.api.file.Directory = run {
+val russhFfiFile: java.io.File = run {
     val override = providers.gradleProperty("russhFfiDir").orNull
-    val local = rootProject.layout.projectDirectory.dir("russh-ffi")
+    val local = rootProject.layout.projectDirectory.dir("russh-ffi").asFile
     when {
-        override != null -> layout.projectDirectory.dir(override).get()
-        local.asFile.resolve("Cargo.toml").exists() -> local.get()
+        override != null -> layout.projectDirectory.dir(override).asFile
+        local.resolve("Cargo.toml").exists() -> local
         else -> {
             val dest = layout.buildDirectory.dir("russh-ffi-src").get().asFile
-            val marker = dest.resolve("russh-ffi-$russhFfiVersion/Cargo.toml")
-            if (!marker.exists()) {
+            val extracted = dest.resolve("russh-ffi-$russhFfiVersion")
+            if (!extracted.resolve("Cargo.toml").exists()) {
                 dest.mkdirs()
                 val tarball = dest.resolve("russh-ffi-$russhFfiVersion.tar.gz")
                 val dl = ProcessBuilder(
@@ -161,10 +161,11 @@ val russhFfiDir: org.gradle.api.file.Directory = run {
                     .redirectErrorStream(true).start()
                 check(proc.waitFor() == 0) { "russh-ffi $russhFfiVersion tarball 解開失敗" }
             }
-            layout.buildDirectory.dir("russh-ffi-src/russh-ffi-$russhFfiVersion").get()
+            extracted
         }
     }
 }
+val russhFfiDir = objects.directoryProperty().apply { set(russhFfiFile) }
 val russhTargetDir = layout.buildDirectory.dir("russh-ffi-target")
 val generatedJvmNative = layout.buildDirectory.dir("generated/russhNative/jvmResources")
 // AGP KMP library 慣例：src/androidMain/jniLibs 會進 AAR；cargo 產物寫這裡（gitignore）。
