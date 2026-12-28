@@ -231,7 +231,7 @@ val buildRusshNativeJvm by tasks.registering {
         }
 
         val targetDir = russhTargetDir.get().asFile.absolutePath
-        val manifestPath = russhFfiDir.file("Cargo.toml").asFile.absolutePath
+        val manifestPath = russhFfiDir.file("Cargo.toml").get().asFile.absolutePath
         val failures = mutableListOf<String>()
 
         for ((target, libFile, subDir) in russhJvmTargets) {
@@ -339,7 +339,7 @@ val buildRusshNativeAndroid by tasks.registering(Exec::class) {
               "RANLIB_${'$'}TARGET=${'$'}TOOLCHAIN/llvm-ranlib${'$'}EXE_EXT" \
               "TARGET_CC=${'$'}LINKER" "TARGET_AR=${'$'}TOOLCHAIN/llvm-ar${'$'}EXE_EXT" \
               cargo build --release --target "${'$'}TARGET" \
-                --manifest-path "${russhFfiDir.file("Cargo.toml").asFile.absolutePath}"
+                --manifest-path "${russhFfiDir.file("Cargo.toml").get().asFile.absolutePath}"
           mkdir -p "${generatedAndroidJniLibs.asFile.absolutePath}/${'$'}ABI"
           cp "${russhTargetDir.get().asFile.absolutePath}/${'$'}TARGET/release/librussh_ffi.so" \
              "${generatedAndroidJniLibs.asFile.absolutePath}/${'$'}ABI/librussh_ffi.so"
@@ -406,8 +406,8 @@ if (isMacHost) {
                 layout.buildDirectory.dir("russh-ios-target").get().asFile.absolutePath,
             )
             environment("IPHONEOS_DEPLOYMENT_TARGET", "15.0")
-            val manifest = russhFfiDir.file("Cargo.toml").asFile.absolutePath
-            val includeDir = russhFfiDir.dir("include").asFile.absolutePath
+            val manifest = russhFfiDir.file("Cargo.toml").get().asFile.absolutePath
+            val includeDir = russhFfiDir.dir("include").get().asFile.absolutePath
             val outDir = nativeOutDir.get().asFile
             val def = defFile.get().asFile
             val targetDir = layout.buildDirectory.dir("russh-ios-target").get().asFile.absolutePath
