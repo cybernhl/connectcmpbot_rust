@@ -141,8 +141,8 @@ val russhFfiDir = run {
     val override = providers.gradleProperty("russhFfiDir").orNull
     val local = rootProject.layout.projectDirectory.dir("russh-ffi")
     when {
-        override != null -> layout.projectDirectory.dir(override)
-        local.asFile.resolve("Cargo.toml").exists() -> local
+        override != null -> layout.projectDirectory.dir(override).get()
+        local.asFile.resolve("Cargo.toml").exists() -> local.get()
         else -> {
             val dest = layout.buildDirectory.dir("russh-ffi-src").get().asFile
             val marker = dest.resolve("russh-ffi-$russhFfiVersion/Cargo.toml")
